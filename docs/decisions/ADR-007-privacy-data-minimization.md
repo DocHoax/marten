@@ -1,36 +1,15 @@
-
-# ADR-001: Modular Monolith Architecture
+# Architecture Decision Record: Privacy-First Data Minimization
 
 ## Status
 Accepted
 
 ## Context
-
-Marten requires multiple business domains including identity,
-communities, discussions, messaging, moderation and notifications.
-
-The project is initially developed by a small engineering team.
+Marten is designed from the ground up for maximum user privacy and minimal data collection.
 
 ## Decision
-
-Use a modular monolith implemented in Go.
-
-Each business domain must have clearly defined responsibilities
-and application interfaces.
+Adhere strictly to data minimization: collect only data required for immediate operational integrity, avoid logging IP addresses or unnecessary telemetry, and store no PII.
 
 ## Consequences
-
-Positive:
-- Simpler deployment.
-- Easier local development.
-- Straightforward transactions.
-- Reduced infrastructure complexity.
-
-Negative:
-- Modules share a deployment lifecycle.
-- Architectural boundaries require discipline.
-
-## Future considerations
-
-Individual modules may be extracted into independent services
-only when measurable engineering requirements justify doing so.
+- Exceptional user privacy posture.
+- Reduced liability regarding data breaches.
+- Alignment with core platform mission.

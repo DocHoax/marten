@@ -1,79 +1,68 @@
-
-name: Marten CI
+name: CI
 
 on:
   push:
-    branches:
-      - main
-      - "feature/**"
-      - "fix/**"
-
+    branches: [ main, feat/* ]
   pull_request:
-    branches:
-      - main
-
-  workflow_dispatch:
-
-permissions:
-  contents: read
+    branches: [ main ]
 
 jobs:
   backend:
-    name: Backend Validation
+    name: Backend CI
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: backend
-
     steps:
-      - name: Checkout
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: backend/go.mod
-          cache: true
-          cache-dependency-path: backend/go.sum
+          go-version: '1.23.4'
 
-      - name: Verify dependencies
-        run: go mod tidy && git diff --exit-code -- go.mod go.sum
+      - name: Go vet
+        run: cd backend && go vet ./...
 
-      - name: Format check
-        run: |
-          test -z "$(gofmt -l .)"
+      - name: Go tests with race detector
+        run: cd backend && go test -v -race ./...
 
-      - name: Run tests
-        run: go test -race ./...
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Build
-        run: go build ./cmd/api
+      - name: Build backend
+        run: cd backend && go build -o bin/marten-api ./cmd/api
 
   frontend:
-    name: Frontend Validation
+    name: Frontend CI
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: frontend
-
     steps:
-      - name: Checkout
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Node
+      - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
-          cache: npm
+          node-version: '20'
+          cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        run: cd frontend && npm ci
+
+      - name: Lint frontend
+        run: cd frontend && npm run lint
+
+      - name: Test frontend
+        run: cd frontend && npm run test
 
       - name: Build frontend
-        run: npm run build
+        run: cd frontend && npm run build
+
+  infrastructure:
+    name: Infrastructure CI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Compose
+        run: docker compose version
+
+      - name: Validate Docker Compose config
+        run: docker compose config

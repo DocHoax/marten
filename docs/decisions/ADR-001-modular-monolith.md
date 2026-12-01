@@ -1,36 +1,15 @@
-
-# ADR-001: Modular Monolith Architecture
+# Architecture Decision Record: Centralized Modular Monolith
 
 ## Status
 Accepted
 
 ## Context
-
-Marten requires multiple business domains including identity,
-communities, discussions, messaging, moderation and notifications.
-
-The project is initially developed by a small engineering team.
+Marten requires multiple business domains including identity, communities, discussions, messaging, moderation and notifications, initially built by a small engineering team.
 
 ## Decision
-
-Use a modular monolith implemented in Go.
-
-Each business domain must have clearly defined responsibilities
-and application interfaces.
+Use a modular monolith implemented in Go. Each business domain has clearly defined responsibilities and application interfaces.
 
 ## Consequences
-
-Positive:
-- Simpler deployment.
-- Easier local development.
-- Straightforward transactions.
-- Reduced infrastructure complexity.
-
-Negative:
-- Modules share a deployment lifecycle.
-- Architectural boundaries require discipline.
-
-## Future considerations
-
-Individual modules may be extracted into independent services
-only when measurable engineering requirements justify doing so.
+- Simpler deployment and local development.
+- Straightforward transactions and reduced infrastructure complexity.
+- Clear architectural boundaries for future service extraction if needed.

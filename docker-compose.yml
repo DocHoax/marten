@@ -1,7 +1,8 @@
+version: "3.8"
 
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17-alpine
     container_name: marten-postgres
     restart: unless-stopped
     environment:

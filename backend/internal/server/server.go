@@ -108,10 +108,15 @@ func (s *Server) handleReady() http.HandlerFunc {
 			statusCode = http.StatusServiceUnavailable
 		}
 
+		statusStr := "ready"
+		if statusCode != http.StatusOK {
+			statusStr = "not ready"
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(statusCode)
 		json.NewEncoder(w).Encode(ReadyResponse{
-			Status:    func() string { if statusCode == http.StatusOK { return "ready" } return "not ready" }(),
+			Status:    statusStr,
 			Database:  dbStatus,
 			Timestamp: time.Now().UTC(),
 		})
