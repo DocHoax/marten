@@ -1,8 +1,8 @@
 # Marten Architecture Proposal — Sprint 1: Identity and Authentication
 
-**Version:** 10.0  
+**Version:** 11.0  
 **Scope:** Identity registration (with Nonce-Based Proof of Possession), Ed25519 challenge-response authentication, session management, and key security  
-**Status:** Pending Review — comprehensive Unicode whitespace and category `Zs` validation applied  
+**Status:** Pending Review — precise unified Unicode whitespace and category `Zs` validation policy applied across Go and JS  
 
 ---
 
@@ -22,7 +22,7 @@ An identity transitions through the following states:
 2. **Registration (with Nonce-Based Proof of Possession):** To prevent public-key squatting and replay attacks during registration:
    - Client requests a registration nonce (`POST /api/v1/identities/nonce`).
    - Server generates a short-lived (60s), single-use random nonce bound explicitly to the requesting public key and registration purpose.
-   - Client normalizes the display name (Unicode NFC, strict rejection of control characters/zero-width formatting/category `Zs` whitespace violations), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
+   - Client normalizes the display name (Unicode NFC, strict enforcement of unified whitespace and character sanitization), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
    - Client submits registration (`POST /api/v1/identities`).
 3. **Active Identity:** The user authenticates via challenge-response to establish a session, allowing them to participate in discussions.
 4. **Key Rotation (Out of Scope for Sprint 1):** Future milestones may allow linking a new public key to an existing identity via cryptographic proof. For Sprint 1, each keypair represents a distinct identity.
@@ -53,7 +53,7 @@ To prevent replay attacks and squatting during registration:
     │◄─────────────────────────────────────────────│                       │
     │                                              │                       │
     │ 4. Normalize display name (NFC,              │                       │
-    │    reject control/Zs-whitespace/length faults│                       │
+    │    enforce unified whitespace/control faults)│                       │
     │    Sign canonical binary payload:            │                       │
     │    [domain_len(1B: 18)][domain(18B)]         │                       │
     │    [nonce(32B)][pubkey(32B)]                 │                       │
@@ -92,20 +92,24 @@ To prevent ambiguity, truncation, or malleability attacks, the signed byte array
 4. **Display Name Length:** 2-byte big-endian unsigned integer (`uint16`) representing the byte length of the display name (`display_name_len`).
 5. **Display Name Bytes:** UTF-8 encoded bytes of the normalized display name.
 
-### Deterministic Display-Name Validation & Sanitization Rules
-To ensure 100% identical validation across JavaScript (client) and Go (server):
-1. **Unicode Normalization (NFC):** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` in JavaScript and `norm.NFC.String()` in Go. Non-valid UTF-8 byte sequences are rejected immediately (`400 Bad Request`).
-2. **Comprehensive Whitespace & Control Character Rejection:** 
-   - **Leading and trailing whitespace rejection:** Display names must not begin or end with any Unicode character falling into General Category `Zs` (Separator, Space — including space ` `, non-breaking space ` `, ogham space mark, en/em spaces, thin space, ideographic space, etc.), nor with ASCII control whitespace (`\t`, `\n`, `\r`, `\v`, `\f`). If any leading or trailing whitespace character is detected, the request is rejected (`400 Bad Request`). Input is never silently trimmed.
-   - **Control & Zero-Width Rejection:** Control characters (General Category `Cc`, `Cf`), zero-width spaces (`​`, `‌`, `‍`, `﻿`), and directional formatting characters are strictly rejected (`400 Bad Request`).
-3. **Dual Length Limits (Code Points & Bytes):**
+### Unified Deterministic Display-Name Validation & Sanitization Policy
+To ensure 100% identical validation across JavaScript (client) and Go (server), display names must satisfy the following explicit policy:
+1. **Valid UTF-8 & Unicode Normalization (NFC):** Input must be valid UTF-8. The server strictly requires Unicode Normalization Form C (NFC). If input is not NFC normalized, the server rejects it (`400 Bad Request`) without auto-normalizing. Clients must execute `.normalize('NFC')` before signing.
+2. **Comprehensive Whitespace & Separator Policy:**
+   - **Leading and Trailing Whitespace Prohibition:** Display names must not begin or end with any Unicode whitespace character (defined as any character where `unicode.IsSpace(r)` is true or `unicode.Is(unicode.Zs, r)` is true, plus ASCII control whitespace `\t`, `\n`, `\r`, `\v`, `\f`). Input is never silently trimmed; leading/trailing whitespace triggers an immediate `400 Bad Request`.
+   - **Internal Ordinary Space (` ' ' `, U+0020):** Permitted internally.
+   - **Internal Non-ASCII Separators (`Zs` category other than U+0020):** Strictly prohibited and rejected (`400 Bad Request`) to prevent homograph / visual spoofing (e.g., non-breaking space ` `, ideographic space `　`).
+   - **Tabs and Newlines:** Strictly prohibited anywhere in the string (`400 Bad Request`).
+3. **Control, Format, Zero-Width & Directional Characters:**
+   - Control (`Cc`) and Format (`Cf`) characters are strictly prohibited (`400 Bad Request`).
+   - Zero-width spaces (`​`), zero-width non-joiners (`‌`), zero-width joiners (`‍`), and byte-order marks / zero-width no-break spaces (`﻿`) are strictly rejected (`400 Bad Request`).
+4. **Dual Length Bounds:**
    - Maximum **64 Unicode code points** (Runes).
    - Maximum **64 bytes** when UTF-8 encoded.
-   - If either limit is exceeded, the request is rejected (`400 Bad Request`).
-4. **Empty Display Names:** Empty display names (0 code points, 0 length bytes) are explicitly valid for users wishing absolute anonymity. When empty, `name_len` is `0x0000` and 0 name bytes follow.
-5. **Display Name Uniqueness:** Display names are **not** globally unique. Multiple independent identities may share the same display name; identity uniqueness is anchored exclusively in the Ed25519 public key.
+5. **Empty Display Names:** Empty display names (0 code points, 0 length bytes) are explicitly valid (`name_len` = `0x0000`).
+6. **Display Name Uniqueness:** Display names are **not** globally unique. Multiple independent identities may share the same display name; identity uniqueness is anchored exclusively in the Ed25519 public key.
 
-**Go validation & serialization reference (Enforcing full Category `Zs` and control character checks):**
+**Go reference implementation (fully shared policy):**
 ```go
 func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyBytes []byte) ([]byte, error) {
     if !utf8.ValidString(displayName) {
@@ -118,19 +122,19 @@ func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyByte
     if len(runes) > 0 {
         firstRune := runes[0]
         lastRune := runes[len(runes)-1]
-        if unicode.Is(unicode.Zs, firstRune) || unicode.IsSpace(firstRune) || unicode.IsControl(firstRune) {
+        if unicode.IsSpace(firstRune) || unicode.Is(unicode.Zs, firstRune) || unicode.IsControl(firstRune) {
             return nil, errors.New("display name cannot begin with whitespace or control characters")
         }
-        if unicode.Is(unicode.Zs, lastRune) || unicode.IsSpace(lastRune) || unicode.IsControl(lastRune) {
+        if unicode.IsSpace(lastRune) || unicode.Is(unicode.Zs, lastRune) || unicode.IsControl(lastRune) {
             return nil, errors.New("display name cannot end with whitespace or control characters")
         }
     }
     for _, r := range displayName {
-        if unicode.IsControl(r) || unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zs, r) && r != ' ' {
-            // Allow ordinary space ' ', but reject other Zs whitespace (non-breaking, ideographic, etc.) or control/format chars
-            if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
-                return nil, errors.New("display name contains forbidden control or format characters")
-            }
+        if unicode.IsControl(r) || unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+            return nil, errors.New("display name contains forbidden control or format characters")
+        }
+        if unicode.Is(unicode.Zs, r) && r != ' ' {
+            return nil, errors.New("display name contains forbidden non-ASCII separator whitespace")
         }
         if r == '​' || r == '‌' || r == '‍' || r == '﻿' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
             return nil, errors.New("display name contains forbidden zero-width or whitespace characters")
@@ -152,23 +156,18 @@ func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyByte
 }
 ```
 
-### Registration Transaction Semantics & Single-Transaction Failure Persistence
-- **Nonce Binding & Ownership:** The registration nonce is stored in the `registration_nonces` table, bound explicitly to the requesting `public_key` column (`public_key` + `nonce`). An attacker cannot use a nonce generated for public key A to register public key B, nor can they replay a nonce across different keys.
-- **Single-Transaction Isolation & Row Serialization:** When `POST /api/v1/identities` is received:
-  1. Opens a database transaction.
-  2. Locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
-  3. Validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, rolls back and returns `400 Bad Request`.
-  4. Verifies the Ed25519 signature over the canonical binary payload.
-  5. **On Signature Verification Success**:
-     - Marks the nonce `used = true`.
-     - Checks public-key uniqueness (`UNIQUE` constraint on `identities.public_key`). If the public key already exists, rolls back the entire transaction and returns `409 Conflict`.
-     - Inserts the identity into `identities` and commits the transaction atomically.
-  6. **On Signature Verification Failure**:
-     - The nonce is **not** consumed (`used` remains `false`), ensuring a user's mistyped signature or display name does not permanently destroy their active registration nonce.
-     - Instead, **within the exact same database transaction**, the backend executes `UPDATE registration_nonces SET failed_attempts = failed_attempts + 1 WHERE nonce = $1`. If `failed_attempts + 1 >= 3`, it updates `used = true` as well.
-     - The transaction **commits** this updated failure counter and returns `400 Bad Request`.
-     - *Why this works safely*: Because the transaction held the row lock (`FOR UPDATE`) throughout the request and committed the counter update before releasing the lock, concurrent requests attempting to use the same nonce are correctly serialized, waiting until the transaction completes, and then observing the updated `failed_attempts` or `used` state. No second transaction is opened while holding a lock, preventing lock contention deadlocks.
-- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, PostgreSQL serializes access via row locks on nonces and the unique constraint (`UNIQUE(public_key)`), ensuring only one insert succeeds while the second receives a unique violation and rolls back cleanly with `409 Conflict`. Database connection errors trigger full transaction rollback without state corruption.
+### Representative Test Cases (Shared Validation Matrix)
+| Input Display Name | Expected Result | Reason |
+|---|---|---|
+| `""` (Empty) | ✅ Valid | Explicitly allowed for anonymity |
+| `"Alice"` | ✅ Valid | Standard ASCII name |
+| `"Alice Smith"` | ✅ Valid | Contains ordinary internal space (`U+0020`) |
+| `" Alice "` | ❌ Rejected (`400`) | Leading and trailing whitespace forbidden |
+| `"Alice Smith"` | ❌ Rejected (`400`) | Non-breaking space (`U+00A0` in `Zs`) forbidden internally |
+| `"Alice　"` | ❌ Rejected (`400`) | Ideographic space forbidden |
+| `"Alice\tSmith"` | ❌ Rejected (`400`) | Tab forbidden |
+| `"Alice​Bob"` | ❌ Rejected (`400`) | Zero-width space forbidden |
+| `"not-nfc"` ( decomposed form ) | ❌ Rejected (`400`) | Must be NFC normalized |
 
 ---
 
