@@ -82,7 +82,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound specifically to the target public key).
   - The client normalizes display names (Unicode NFC) and signs a strict canonical binary payload: `domain || nonce || public_key || display_name`.
   - The server atomically consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
-- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce. If signature verification fails, the nonce consumption is rolled back rather than permanently burned, protecting against transient user input errors while limiting brute-force attempts via `failed_attempts` tracking.
+- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce. If signature verification fails, nonce consumption is rolled back (not permanently burned), while a separate bounded counter tracks `failed_attempts` to limit brute-force attacks.
 
 ### 3.3 Replay Attacks & Challenge Verification Concurrency
 - **Description**: An attacker intercepts a valid signed challenge or attempts concurrent reuse.
@@ -112,7 +112,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Cookies are configured with `HttpOnly` and `SameSite=Strict`.
   - Raw session tokens are never stored in the database; only their SHA-256 hashes (`token_hash`) are persisted.
   - Transport is exclusively over Tor v3 Onion Services.
-- **Residual Risk**: Moderate under active XSS. While `HttpOnly` prevents direct JavaScript cookie reading via `document.cookie`, an active XSS execution can issue `fetch` requests carrying the authenticated cookie. `SameSite=Strict` and onion isolation mitigate cross-site risks, but XSS remains a severe threat.
+- **Residual Risk**: Moderate under active XSS. While `HttpOnly` prevents direct JavaScript cookie reading via `document.cookie`, an active XSS execution can issue `fetch` requests carrying the authenticated session cookie. `SameSite=Strict` and onion isolation mitigate cross-site risks, but XSS remains a severe threat.
 
 ### 3.6 Session Fixation
 - **Description**: An attacker forces a user to authenticate using a pre-determined session token.

@@ -1,8 +1,8 @@
 # Marten Architecture Proposal — Sprint 1: Identity and Authentication
 
-**Version:** 6.0  
+**Version:** 7.0  
 **Scope:** Identity registration (with Nonce-Based Proof of Possession), Ed25519 challenge-response authentication, session management, and key security  
-**Status:** Pending Review — final canonical encoding, registration transaction semantics, and normalization applied  
+**Status:** Pending Review — precise transactional isolation and non-consuming failed-attempt persistence applied  
 
 ---
 
@@ -73,11 +73,12 @@ To prevent replay attacks and squatting during registration:
     │                                              │    Mark nonce used=true│
     │                                              │    Check uniqueness   │
     │                                              │    INSERT INTO idents │
+    │                                              │    (Commit TX)        │
     │                                              │    On Failure:        │
-    │                                              │    Rollback nonce     │
-    │                                              │    consumption,       │
-    │                                              │    increment failed   │
-    │                                              │──────────────────────►│
+    │                                              │    UPDATE failed_atts │
+    │                                              │    = failed_atts + 1  │
+    │                                              │    (Commit counter TX)│
+    │─────────────────────────────────────────────►│                       │
     │ 9. 201 Created (or 400/409)                  │                       │
     │◄─────────────────────────────────────────────│                       │
 ```
@@ -114,22 +115,21 @@ buf = append(buf, nameLenBytes...)
 buf = append(buf, nameBytes...)
 ```
 
-### Registration Transaction Semantics & Failure Handling
+### Registration Transaction Semantics & Failure Handling (Resolving Nonce Persistence)
 - **Nonce Binding & Ownership:** The registration nonce is stored in the `registration_nonces` table, bound explicitly to the requesting `public_key` column (`public_key` + `nonce`). An attacker cannot use a nonce generated for public key A to register public key B, nor can they replay a nonce across different keys.
-- **Deterministic Transaction & Rollback Model:** When `POST /api/v1/identities` is received:
-  1. Opens a database transaction.
-  2. Locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
-  3. Validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, rolls back and returns `400 Bad Request`.
-  4. Verifies the Ed25519 signature over the canonical binary payload.
-  5. **On Signature Verification Success**:
-     - Marks the nonce `used = true`.
-     - Checks public-key uniqueness (`UNIQUE` constraint on `identities.public_key`). If the public key already exists, rolls back the entire transaction and returns `409 Conflict`.
-     - Inserts the identity into `identities` and commits atomically.
-  6. **On Signature Verification Failure**:
-     - The nonce is **not** permanently consumed (`used` remains `false`).
-     - Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction.
-     - If `failed_attempts >= 3`, the nonce is invalidated (`used = true`), preventing brute-force probing of registration nonces while ensuring a single mistyped signature does not permanently destroy a legitimate user's active registration nonce.
-- **Payload Size Limit:** Request bodies are strictly limited to 4 KB at the router middleware level.
+- **Persistence of Failed Attempts without Consuming Nonce:** 
+  - When `POST /api/v1/identities` is received, the backend opens a database transaction and locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
+  - It validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, returns `400 Bad Request`.
+  - Ed25519 signature verification is executed.
+  - **On Signature Verification Success**: 
+    - The nonce is marked `used = true`.
+    - Public-key uniqueness is checked. If unique, the identity is inserted and the transaction commits atomically.
+    - If the public key already exists (`UNIQUE` violation), the transaction rolls back entirely.
+  - **On Signature Verification Failure**:
+    - **Crucial Distinction**: The nonce is **not** consumed (`used` remains `false`), allowing the legitimate user to correct their signature or display name and re-submit using the same active nonce.
+    - However, to prevent brute-force attacks against the nonce or signature, the backend **commits a separate short transaction** (or updates the counter in the current transaction before rolling back verification) that increments `failed_attempts = failed_attempts + 1`. 
+    - *Technical Implementation Note*: To persist `failed_attempts` while preserving the nonce for subsequent valid attempts, the failure handler executes a discrete `UPDATE registration_nonces SET failed_attempts = failed_attempts + 1 WHERE nonce = $1` statement and commits it, or uses a nested savepoint. If `failed_attempts` reaches 3, a final update marks `used = true` (locking out the nonce).
+- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, the database unique constraint (`UNIQUE(public_key)`) ensures only one insert succeeds; the second transaction receives a unique violation and rolls back cleanly with `409 Conflict`.
 
 ---
 
@@ -185,8 +185,7 @@ Authentication proves possession of the private key corresponding to a registere
     │                                              │       Increment       │
     │                                              │       failed_attempts │
     │                                              │       (Commit counter)│
-    │                                              │──────────────────────►│
-    │                                              │◄──────────────────────│
+    │─────────────────────────────────────────────►│                       │
     │ 11. 200 OK + Set-Cookie (Success)            │                       │
     │     or 401 Unauthorized (Failure)            │                       │
     │◄─────────────────────────────────────────────│                       │
@@ -198,7 +197,7 @@ Authentication proves possession of the private key corresponding to a registere
 3. **In-Transaction Signature Verification**: Ed25519 signature verification (`crypto/ed25519.Verify`) over `challenge_bytes || []byte("marten-auth-v1") || public_key_bytes` is executed *while the row is locked* inside the database transaction.
 4. **Deterministic Outcome Handling**:
    - **On Success**: The challenge row is updated (`used = true`), the session token SHA-256 hash is inserted into the `sessions` table, and the transaction commits atomically. Multiple concurrent requests for the same challenge will see `used = true` on the second attempt and fail safely.
-   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction. If `failed_attempts` reaches 3, the challenge is automatically marked `used = true` (permanently locked out). This prevents an attacker from spamming unlimited signature attempts against a single challenge while ensuring a single mistyped signature does not instantly invalidate a legitimate user's challenge.
+   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction (or via a discrete persistence statement). If `failed_attempts` reaches 3, the challenge is automatically marked `used = true` (permanently locked out). This prevents an attacker from spamming unlimited signature attempts against a single challenge while ensuring a single mistyped signature does not instantly invalidate a legitimate user's challenge.
 5. **Anti-Enumeration**: Unknown public keys trigger a constant-time dummy verification and return generic `401 Unauthorized`.
 
 ---
@@ -217,7 +216,7 @@ After successful verification, the server establishes a session.
 - **CSRF Protection:** 
   - `SameSite=Strict` ensures cookies are not sent on cross-site requests.
   - As defense-in-depth, state-changing endpoints validate the `Origin` header against the expected onion service origin.
-- **XSS & Session Boundary Note:** While `HttpOnly` protects cookie confidentiality from direct JavaScript access via `document.cookie`, an active XSS vulnerability can still issue `fetch` requests carrying the authenticated cookie. Cookie attributes mitigate cross-site risks but do not neutralize XSS.
+- **XSS & Session Boundary Note:** While `HttpOnly` protects cookie confidentiality from direct JavaScript access via `document.cookie`, an active XSS vulnerability can still issue `fetch` requests carrying the authenticated session cookie. Cookie attributes mitigate cross-site risks but do not neutralize XSS.
 
 ---
 
@@ -225,7 +224,7 @@ After successful verification, the server establishes a session.
 
 ### Browser Private-Key Custody Limitations & XSS Reality
 Client-side key custody means the user's device is the sole custodian of their private key. 
-- **XSS Vulnerability:** Encrypted IndexedDB storage provides protection against passive data inspection or unencrypted local storage dumps, but **it is not complete protection against XSS**. If a malicious script executes on the page (XSS) while the user is unlocked, it can intercept signing operations, capture passphrases, or access decrypted key material in memory.
+- **XSS Vulnerability:** Encrypted IndexedDB storage provides protection against passive data inspection or insecure storage, but **it is not complete protection against XSS**. If a malicious script executes on the page (XSS) while the user is unlocked, it can intercept signing operations, capture passphrases, or access decrypted key material in memory.
 - **Memory Zeroization Limitations:** JavaScript (V8/SpiderMonkey) utilizes garbage collection and internal string/buffer copying. Consequently, JavaScript cannot guarantee secure zeroization of private-key material or passphrases in memory. Marten explicitly documents this limitation: client-side security assumes a trustworthy browser execution environment.
 
 ### Resolving the Storage & Backup Incompatibility
