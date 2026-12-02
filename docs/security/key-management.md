@@ -1,7 +1,7 @@
 # Key Management Specification: Client-Side Ed25519 Custody & Storage
 
-**Version:** 4.0  
-**Scope:** Key generation, passphrase-encrypted storage (AES-256-GCM + PBKDF2), AAD-authenticated backups, and multi-device revocation  
+**Version:** 5.0  
+**Scope:** Key generation, passphrase-encrypted storage (AES-256-GCM + PBKDF2), canonical AAD-authenticated backups, and multi-device revocation  
 
 ---
 
@@ -24,25 +24,24 @@ Marten identities are Ed25519 keypairs generated entirely client-side. The priva
 
 - **Selected Approach:** Extractable key material, immediately encrypted at rest in IndexedDB using AES-256-GCM (key derived via PBKDF2-HMAC-SHA256, 210,000 iterations, 16-byte random salt, 12-byte IV).
 - **Passphrase Handling:** Supplied by the user during identity creation. The passphrase is never stored; it is held in browser memory only during active unlock sessions and cleared immediately upon signing or timeout.
-- **Critical Security Caveat (XSS):** Encrypted IndexedDB storage protects data at rest against passive disk inspection or unencrypted local storage dumps. **It does not prevent XSS.** A malicious script executing on the page can intercept signing operations or access decrypted keys in browser memory. Client-side key custody assumes a trustworthy browser runtime.
+- **Critical Security Caveat (XSS):** Encrypted IndexedDB storage protects data at rest against passive disk inspection or unencrypted local storage dumps. **It does not prevent XSS.** A malicious script executing on the page can intercept signing operations or access decrypted keys in memory. Client-side key custody assumes a trustworthy browser runtime.
 
 ---
 
-## 4. Versioned Backup and Recovery Format (with AES-GCM AAD)
+## 4. Versioned Backup and Recovery Format (with Canonical AAD)
 
-Users can export their identity as an encrypted backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. 
+Users can export their identity as an encrypted JSON backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. 
 
 ### Canonical AAD Serialization Format
-The AAD byte string is strictly constructed in a canonical order before being passed to AES-GCM decryption/encryption:
-1. `version`: uint32 big-endian (4 bytes)
-2. `algorithm`: UTF-8 string bytes (null-terminated or fixed length)
-3. `kdf`: UTF-8 string bytes
-4. `iterations`: uint32 big-endian (4 bytes)
+The AAD byte array passed to AES-GCM encryption and decryption is strictly serialized as:
+1. `version`: `uint32` big-endian (4 bytes)
+2. `algorithm`: UTF-8 string bytes of `"aes-256-gcm"` (11 bytes)
+3. `kdf`: UTF-8 string bytes of `"pbkdf2-hmac-sha256"` (18 bytes)
+4. `iterations`: `uint32` big-endian (4 bytes, value `210000`)
 5. `salt`: raw bytes (16 bytes)
 6. `iv`: raw bytes (12 bytes)
 7. `public_key`: raw bytes (32 bytes)
-
-If any metadata header is modified by an attacker, AES-GCM decryption fails with an authentication tag mismatch, rejecting the tampered backup file immediately.
+Total AAD length: $4 + 11 + 18 + 4 + 16 + 12 + 32 = 97$ bytes. Any metadata modification causes AES-GCM decryption to fail immediately with an authentication tag mismatch.
 
 ```json
 {

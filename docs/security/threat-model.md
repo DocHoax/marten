@@ -1,7 +1,7 @@
 # Threat Model: Identity and Authentication
 
 ## Overview
-This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage. All residual risks are explicitly acknowledged.
+This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage. Residual risks are honestly and explicitly documented.
 
 ---
 
@@ -54,9 +54,9 @@ This threat model analyzes the security architecture of Marten's identity and au
 | Ed25519 Private Key | Browser Memory (transient) / IndexedDB (encrypted) | **Critical** | Never transmitted; encrypted at rest with AES-256-GCM (PBKDF2-HMAC-SHA256, 210,000 iterations) |
 | Passphrase | Memory (transient during unlock) | **Critical** | Never stored anywhere |
 | Ed25519 Public Key | Browser + PostgreSQL `identities` table | **Public** | Intentionally public identifier |
-| Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, consumed atomically via `SELECT ... FOR UPDATE` |
-| Registration Signature | Ephemeral during registration request | **Medium** | Verified against canonical payload: `"marten-register-v1" || nonce || public_key || display_name` |
-| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, consumed conditionally upon successful verification |
+| Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed atomically via `SELECT ... FOR UPDATE` |
+| Registration Signature | Ephemeral during registration request | **Medium** | Verified against strict canonical binary payload |
+| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed conditionally via deterministic atomic transaction |
 | Session Token (Raw) | Browser Cookie (`__Host-marten_session`, `HttpOnly`, `Secure`, `SameSite=Strict`) | **High** | Never stored on server; transmitted over `.onion` only |
 | Session Token Hash | PostgreSQL `sessions` table (`token_hash`) | **Medium** | SHA-256 hash stored; raw token cannot be derived from DB dump |
 
@@ -79,10 +79,10 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Attack Vector**: API request to `POST /api/v1/identities` without proof of possession or via replayed signature.
 - **Impact**: Unauthorized identity registration or squatting.
 - **Mitigations**:
-  - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound to the specific public key).
-  - The client signs a canonical payload: `"marten-register-v1" || nonce || public_key || display_name`.
+  - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound specifically to the target public key).
+  - The client signs a strict canonical binary payload: `domain || nonce || public_key || display_name`.
   - The server atomically consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
-- **Residual Risk**: Negligible. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce.
+- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce.
 
 ### 3.3 Replay Attacks & Challenge Verification Concurrency
 - **Description**: An attacker intercepts a valid signed challenge or attempts concurrent reuse.
@@ -91,8 +91,8 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Mitigations**:
   - Challenges are cryptographically random 32-byte values generated via `crypto/rand`.
   - Challenges have a strict 60-second expiration (`expires_at`).
-  - **Deterministic Atomic Transaction**: Challenge verification locks the row (`SELECT ... FOR UPDATE`), verifies state and signature inside the transaction, and marks `used = true` only upon successful verification. Failed signatures do not burn the challenge prematurely (preventing malicious invalidation), while bounded failed attempts (`failed_attempts < 3`) protect against brute-force attacks.
-- **Residual Risk**: Low. A malicious intermediary who intercepts a challenge could submit invalid signatures up to the `failed_attempts` limit (3 attempts), after which the challenge is invalidated; the legitimate user can simply request a fresh challenge.
+  - **Deterministic Atomic Transaction**: Challenge verification locks the row (`SELECT ... FOR UPDATE`), verifies state, expiry, and signature inside the transaction, and marks `used = true` only upon successful verification. Failed signatures increment a `failed_attempts` counter (max 3 allowed) without premature consumption, protecting against brute-force while preventing malicious denial-of-service challenge invalidation.
+- **Residual Risk**: Moderate. An active intermediary who intercepts a challenge could submit up to 3 invalid signatures to lock out the challenge, forcing the legitimate user to request a fresh challenge. Rate limiting per public key bounds this risk.
 
 ### 3.4 Challenge Interception & Cross-Protocol Signature Reuse
 - **Description**: An attacker tricks a user into signing a challenge intended for another purpose or network.
@@ -101,7 +101,7 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Mitigations**:
   - Tor v3 Onion Services provide end-to-end transport encryption, preventing network sniffing.
   - The signed payload explicitly binds the challenge, public key, and purpose string (`"marten-auth-v1"`): `challenge_bytes || "marten-auth-v1" || public_key_bytes`.
-- **Residual Risk**: Negligible.
+- **Residual Risk**: Low.
 
 ### 3.5 Session Theft & Cookie Security
 - **Description**: An attacker steals an active session token.

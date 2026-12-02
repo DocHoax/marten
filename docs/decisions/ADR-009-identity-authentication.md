@@ -13,10 +13,10 @@ Use a robust two-step challenge-response authentication protocol with a determin
 3. Client submits `POST /api/v1/auth/verify`.
 4. The server executes a deterministic database transaction:
    - Locks the challenge row via `SELECT ... FOR UPDATE`.
-   - Checks `used = false` and `expires_at > NOW()`.
+   - Checks `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`.
    - Verifies the Ed25519 signature *while the row is locked* using Go's `crypto/ed25519.Verify`.
-   - **On Success**: Marks the challenge `used = true`, creates the session token hash in the `sessions` table, and commits atomically.
-   - **On Failure**: The challenge row is **not** marked `used = true` (preventing malicious challenge invalidation), and the challenge's `failed_attempts` counter is incremented. If `failed_attempts >= 3`, the challenge is invalidated (`used = true`).
+   - **On Success**: Marks the challenge `used = true`, inserts the session token hash into the `sessions` table, and commits atomically.
+   - **On Failure**: The challenge row is **not** marked `used = true` (preventing malicious challenge invalidation). Instead, `failed_attempts = failed_attempts + 1` is updated and committed within the transaction. If `failed_attempts >= 3`, the challenge is automatically invalidated (`used = true`).
 
 ### Purpose String Binding
 The signed payload includes the explicit purpose string `"marten-auth-v1"`. This prevents cross-protocol signature reuse attacks where a signature generated for one protocol purpose could be replayed against another.
@@ -26,7 +26,7 @@ The signed payload includes the explicit purpose string `"marten-auth-v1"`. This
 - No password storage or PII required.
 - Cryptographically strong proof of possession.
 - Immune to replay attacks and challenge race conditions.
-- Prevents malicious challenge invalidation via invalid signature submissions.
+- Prevents malicious challenge invalidation via invalid signature submissions while bounding brute-force attempts.
 
 ### Negative / Trade-offs
 - Losing the private key means permanent identity loss with no server-side recovery.

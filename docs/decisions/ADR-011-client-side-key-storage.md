@@ -10,7 +10,7 @@ The Ed25519 private key must never leave the browser. It must survive page reloa
 Store the private key in client-side IndexedDB encrypted with AES-256-GCM, using a key derived from a user-supplied passphrase:
 - **Key Derivation:** PBKDF2-HMAC-SHA256, 210,000 iterations, 16-byte random salt.
 - **Cipher:** AES-256-GCM with a 12-byte random IV.
-- **Backup Format:** Versioned JSON export containing salt, IV, ciphertext, and public key, authenticated via **AES-GCM Additional Authenticated Data (AAD)** (`{ version: 1, algorithm, kdf, iterations, salt, iv, ciphertext, public_key }`).
+- **Backup Format:** Versioned JSON export containing salt, IV, ciphertext, and public key, authenticated via canonical **AES-GCM Additional Authenticated Data (AAD)** (`{ version: 1, algorithm, kdf, iterations, salt, iv, ciphertext, public_key }`).
 - **Passphrase Handling:** Never stored; held in memory only during active unlock sessions.
 
 ### Security Limitations & XSS Reality Acknowledged
@@ -18,7 +18,7 @@ Encrypted IndexedDB storage protects data at rest against passive disk inspectio
 
 ## Consequences
 ### Positive
-- AAD-authenticated backups prevent metadata tampering.
+- Canonical AAD-authenticated backups prevent metadata tampering.
 - Portable backups across devices.
 - Versioned format allows future algorithm migrations.
 
