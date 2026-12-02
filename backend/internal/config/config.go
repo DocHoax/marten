@@ -6,14 +6,14 @@ import (
 )
 
 type Config struct {
-	Port     string
-	DBHost   string
-	DBPort   string
-	DBUser   string
-	DBPass   string
-	DBName   string
+	Port      string
+	DBHost    string
+	DBPort    string
+	DBUser    string
+	DBPass    string
+	DBName    string
 	DBSSLMode string
-	LogLevel string
+	LogLevel  string
 }
 
 func Load() (*Config, error) {

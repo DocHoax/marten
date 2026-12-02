@@ -19,6 +19,9 @@ jobs:
         with:
           go-version: '1.25.11'
 
+      - name: Check Go formatting
+        run: cd backend && test -z "$(gofmt -s .)" || { echo "Code is not formatted with gofmt -s:"; gofmt -s -d .; exit 1; }
+
       - name: Go vet
         run: cd backend && go vet ./...
 

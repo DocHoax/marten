@@ -38,11 +38,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) routes() {
 	s.router.Use(middleware.RequestID)
-	s.router.Use(middleware.RealIP)
 	s.router.Use(middleware.Recoverer)
 	s.router.Use(middleware.Timeout(60 * time.Second))
 
-	// Structured request logging middleware using slog
+	// Structured request logging middleware using slog (data minimization: no IP addresses or PII logged)
 	s.router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
@@ -55,7 +54,6 @@ func (s *Server) routes() {
 					slog.Int("status", ww.Status()),
 					slog.Int("bytes", ww.BytesWritten()),
 					slog.Duration("duration", time.Since(start)),
-					slog.String("remote_ip", r.RemoteAddr),
 					slog.String("request_id", middleware.GetReqID(r.Context())),
 				)
 			}()

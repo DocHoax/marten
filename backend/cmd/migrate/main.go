@@ -22,11 +22,21 @@ func main() {
 		pass := os.Getenv("DB_PASSWORD")
 		name := os.Getenv("DB_NAME")
 		sslmode := os.Getenv("DB_SSLMODE")
-		if host == "" { host = "localhost" }
-		if port == "" { port = "5432" }
-		if user == "" { user = "marten" }
-		if name == "" { name = "marten" }
-		if sslmode == "" { sslmode = "disable" }
+		if host == "" {
+			host = "localhost"
+		}
+		if port == "" {
+			port = "5432"
+		}
+		if user == "" {
+			user = "marten"
+		}
+		if name == "" {
+			name = "marten"
+		}
+		if sslmode == "" {
+			sslmode = "disable"
+		}
 		dbURL = fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=%s", user, pass, host, port, name, sslmode)
 	}
 
