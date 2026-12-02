@@ -1,6 +1,6 @@
 # Key Management Specification: Client-Side Ed25519 Custody & Storage
 
-**Version:** 5.0  
+**Version:** 6.0  
 **Scope:** Key generation, passphrase-encrypted storage (AES-256-GCM + PBKDF2), canonical AAD-authenticated backups, and multi-device revocation  
 
 ---
@@ -33,7 +33,7 @@ Marten identities are Ed25519 keypairs generated entirely client-side. The priva
 Users can export their identity as an encrypted JSON backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. 
 
 ### Canonical AAD Serialization Format
-The AAD byte array passed to AES-GCM encryption and decryption is strictly serialized as:
+The AAD byte array passed to AES-GCM encryption and decryption is strictly serialized in a deterministic binary format:
 1. `version`: `uint32` big-endian (4 bytes)
 2. `algorithm`: UTF-8 string bytes of `"aes-256-gcm"` (11 bytes)
 3. `kdf`: UTF-8 string bytes of `"pbkdf2-hmac-sha256"` (18 bytes)

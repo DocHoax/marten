@@ -15,6 +15,9 @@ After successful authentication, the server must maintain session state so the c
 - Revocation via `POST /api/v1/auth/logout` (deletes session row).
 - CSRF protection relies primarily on `SameSite=Strict` and origin isolation over Tor v3 Onion Services, reinforced by `Origin` header validation on state-changing requests.
 
+### XSS & Session Boundary Acknowledgment
+While `HttpOnly` protects cookie confidentiality from direct JavaScript access via `document.cookie`, an active XSS vulnerability can still issue `fetch` requests carrying the authenticated session cookie. Cookie attributes mitigate cross-site risks but do not neutralize XSS.
+
 ### Database Compromise Mitigation
 If the PostgreSQL database is compromised (e.g., via dump or SQL injection), an attacker obtains only `SHA-256` session hashes, not raw tokens. Due to the preimage resistance of SHA-256, these hashes cannot be reversed to valid session tokens.
 
@@ -27,3 +30,4 @@ If the PostgreSQL database is compromised (e.g., via dump or SQL injection), an 
 ### Negative / Trade-offs
 - Users must re-authenticate every 24 hours.
 - Server-side session state requires database lookup per authenticated request.
+- XSS remains a severe threat if browser security boundary is breached.

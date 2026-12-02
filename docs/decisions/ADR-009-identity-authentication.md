@@ -16,7 +16,7 @@ Use a robust two-step challenge-response authentication protocol with a determin
    - Checks `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`.
    - Verifies the Ed25519 signature *while the row is locked* using Go's `crypto/ed25519.Verify`.
    - **On Success**: Marks the challenge `used = true`, inserts the session token hash into the `sessions` table, and commits atomically.
-   - **On Failure**: The challenge row is **not** marked `used = true` (preventing malicious challenge invalidation). Instead, `failed_attempts = failed_attempts + 1` is updated and committed within the transaction. If `failed_attempts >= 3`, the challenge is automatically invalidated (`used = true`).
+   - **On Failure**: The challenge row is **not** marked `used = true` (preventing malicious challenge invalidation). Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction. If `failed_attempts >= 3`, the challenge is automatically invalidated (`used = true`).
 
 ### Purpose String Binding
 The signed payload includes the explicit purpose string `"marten-auth-v1"`. This prevents cross-protocol signature reuse attacks where a signature generated for one protocol purpose could be replayed against another.

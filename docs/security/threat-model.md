@@ -1,7 +1,7 @@
 # Threat Model: Identity and Authentication
 
 ## Overview
-This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage. Residual risks are honestly and explicitly documented.
+This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage. Residual risks are honestly and explicitly documented without claiming complete elimination of attack vectors.
 
 ---
 
@@ -55,8 +55,8 @@ This threat model analyzes the security architecture of Marten's identity and au
 | Passphrase | Memory (transient during unlock) | **Critical** | Never stored anywhere |
 | Ed25519 Public Key | Browser + PostgreSQL `identities` table | **Public** | Intentionally public identifier |
 | Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed atomically via `SELECT ... FOR UPDATE` |
-| Registration Signature | Ephemeral during registration request | **Medium** | Verified against strict canonical binary payload |
-| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed conditionally via deterministic atomic transaction |
+| Registration Signature | Ephemeral during registration request | **Medium** | Verified against strict canonical binary payload (Unicode NFC normalized) |
+| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed conditionally via deterministic atomic transaction (`failed_attempts < 3`) |
 | Session Token (Raw) | Browser Cookie (`__Host-marten_session`, `HttpOnly`, `Secure`, `SameSite=Strict`) | **High** | Never stored on server; transmitted over `.onion` only |
 | Session Token Hash | PostgreSQL `sessions` table (`token_hash`) | **Medium** | SHA-256 hash stored; raw token cannot be derived from DB dump |
 
@@ -80,9 +80,9 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Impact**: Unauthorized identity registration or squatting.
 - **Mitigations**:
   - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound specifically to the target public key).
-  - The client signs a strict canonical binary payload: `domain || nonce || public_key || display_name`.
+  - The client normalizes display names (Unicode NFC) and signs a strict canonical binary payload: `domain || nonce || public_key || display_name`.
   - The server atomically consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
-- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce.
+- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce. If signature verification fails, the nonce consumption is rolled back rather than permanently burned, protecting against transient user input errors while limiting brute-force attempts via `failed_attempts` tracking.
 
 ### 3.3 Replay Attacks & Challenge Verification Concurrency
 - **Description**: An attacker intercepts a valid signed challenge or attempts concurrent reuse.
@@ -92,7 +92,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Challenges are cryptographically random 32-byte values generated via `crypto/rand`.
   - Challenges have a strict 60-second expiration (`expires_at`).
   - **Deterministic Atomic Transaction**: Challenge verification locks the row (`SELECT ... FOR UPDATE`), verifies state, expiry, and signature inside the transaction, and marks `used = true` only upon successful verification. Failed signatures increment a `failed_attempts` counter (max 3 allowed) without premature consumption, protecting against brute-force while preventing malicious denial-of-service challenge invalidation.
-- **Residual Risk**: Moderate. An active intermediary who intercepts a challenge could submit up to 3 invalid signatures to lock out the challenge, forcing the legitimate user to request a fresh challenge. Rate limiting per public key bounds this risk.
+- **Residual Risk**: Moderate. An active intermediary who intercepts a challenge could submit up to 3 invalid signatures to lock out the challenge (`failed_attempts >= 3`), forcing the legitimate user to request a fresh challenge. Rate limiting per public key bounds this risk.
 
 ### 3.4 Challenge Interception & Cross-Protocol Signature Reuse
 - **Description**: An attacker tricks a user into signing a challenge intended for another purpose or network.
@@ -112,7 +112,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Cookies are configured with `HttpOnly` and `SameSite=Strict`.
   - Raw session tokens are never stored in the database; only their SHA-256 hashes (`token_hash`) are persisted.
   - Transport is exclusively over Tor v3 Onion Services.
-- **Residual Risk**: Moderate under active XSS (as session cookies without `__Host-` are protected by `HttpOnly`, but XSS can still issue fetch requests carrying the cookie). `SameSite=Strict` and onion isolation mitigate cross-site risks.
+- **Residual Risk**: Moderate under active XSS. While `HttpOnly` prevents direct JavaScript cookie reading via `document.cookie`, an active XSS execution can issue `fetch` requests carrying the authenticated cookie. `SameSite=Strict` and onion isolation mitigate cross-site risks, but XSS remains a severe threat.
 
 ### 3.6 Session Fixation
 - **Description**: An attacker forces a user to authenticate using a pre-determined session token.
