@@ -1,8 +1,8 @@
 # Marten Architecture Proposal — Sprint 1: Identity and Authentication
 
-**Version:** 8.0  
+**Version:** 9.0  
 **Scope:** Identity registration (with Nonce-Based Proof of Possession), Ed25519 challenge-response authentication, session management, and key security  
-**Status:** Pending Review — final transactional isolation, deterministic NFC display-name sanitization, and AAD byte layout applied  
+**Status:** Pending Review — single-transaction registration failure persistence applied  
 
 ---
 
@@ -52,7 +52,7 @@ To prevent replay attacks and squatting during registration:
     │    JSON: { nonce }                           │                       │
     │◄─────────────────────────────────────────────│                       │
     │                                              │                       │
-    │ 4. Normalize display name (Unicode NFC,      │                       │
+    │ 4. Normalize display name (NFC,              │                       │
     │    reject control/whitespace/length faults)  │                       │
     │    Sign canonical binary payload:            │                       │
     │    [domain_len(1B: 18)][domain(18B)]         │                       │
@@ -76,9 +76,9 @@ To prevent replay attacks and squatting during registration:
     │                                              │    INSERT INTO idents │
     │                                              │    (Commit TX)        │
     │                                              │    On Failure (Sig):  │
-    │                                              │    UPDATE failed_atts │
-    │                                              │    = failed_atts + 1  │
-    │                                              │    (Commit separate TX)│
+    │                                              │    Increment          │
+    │                                              │    failed_attempts    │
+    │                                              │    (Commit same TX)   │
     │─────────────────────────────────────────────►│                       │
     │ 9. 201 Created (or 400/409)                  │                       │
     │◄─────────────────────────────────────────────│                       │
@@ -94,7 +94,7 @@ To prevent ambiguity, truncation, or malleability attacks, the signed byte array
 
 ### Deterministic Display-Name Validation & Sanitization Rules
 To ensure 100% identical validation across JavaScript (client) and Go (server):
-1. **Unicode Normalization:** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` before signing.
+1. **Unicode Normalization:** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` in JavaScript and `norm.NFC.String()` in Go.
 2. **Whitespace & Control Character Rejection:** 
    - Leading and trailing whitespace characters (Unicode General Category `Zs`, plus `\t`, `\n`, `\r`) are **rejected** (not trimmed) with a `400 Bad Request`.
    - Control characters (Unicode General Category `Cc`, `Cf`), zero-width spaces (`​`, `‌`, `‍`, `﻿`), and directional formatting characters are strictly **rejected** (`400 Bad Request`).
@@ -135,21 +135,23 @@ func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyByte
 }
 ```
 
-### Registration Transaction Semantics & Nonce Failure Policy
+### Registration Transaction Semantics & Single-Transaction Failure Persistence
 - **Nonce Binding & Ownership:** The registration nonce is stored in the `registration_nonces` table, bound explicitly to the requesting `public_key` column (`public_key` + `nonce`). An attacker cannot use a nonce generated for public key A to register public key B, nor can they replay a nonce across different keys.
-- **Deterministic Transaction & Failure Isolation Model:** When `POST /api/v1/identities` is received:
-  1. Opens a database transaction and locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
-  2. Validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, rolls back and returns `400 Bad Request`.
-  3. Verifies the Ed25519 signature over the canonical binary payload.
-  4. **On Signature Verification Success**:
+- **Single-Transaction Isolation & Row Serialization:** When `POST /api/v1/identities` is received:
+  1. Opens a database transaction.
+  2. Locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
+  3. Validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, rolls back and returns `400 Bad Request`.
+  4. Verifies the Ed25519 signature over the canonical binary payload.
+  5. **On Signature Verification Success**:
      - Marks the nonce `used = true`.
      - Checks public-key uniqueness (`UNIQUE` constraint on `identities.public_key`). If the public key already exists, rolls back the entire transaction and returns `409 Conflict`.
-     - Inserts the identity into `identities` and commits atomically.
-  5. **On Signature Verification Failure**:
+     - Inserts the identity into `identities` and commits the transaction atomically.
+  6. **On Signature Verification Failure**:
      - The nonce is **not** consumed (`used` remains `false`), ensuring a user's mistyped signature or display name does not permanently destroy their active registration nonce.
-     - To protect against brute-force probing of registration nonces while preserving the nonce for subsequent valid attempts, the backend **commits a discrete, separate transaction** that increments `failed_attempts = failed_attempts + 1` for that nonce. 
-     - If `failed_attempts` reaches 3, a final update marks the nonce `used = true` (locking out the nonce).
-- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, the database unique constraint (`UNIQUE(public_key)`) ensures only one insert succeeds; the second transaction receives a unique violation and rolls back cleanly with `409 Conflict`. Database errors (e.g. connection drops) cause full transaction rollback without state corruption.
+     - Instead, **within the exact same database transaction**, the backend executes `UPDATE registration_nonces SET failed_attempts = failed_attempts + 1 WHERE nonce = $1`. If `failed_attempts + 1 >= 3`, it updates `used = true` as well.
+     - The transaction **commits** this updated failure counter and returns `400 Bad Request`.
+     - *Why this works safely*: Because the transaction held the row lock (`FOR UPDATE`) throughout the request and committed the counter update before releasing the lock, concurrent requests attempting to use the same nonce are correctly serialized, waiting until the transaction completes, and then observing the updated `failed_attempts` or `used` state. No second transaction is opened while holding a lock, preventing lock contention deadlocks.
+- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, PostgreSQL serializes access via row locks on nonces and the unique constraint (`UNIQUE(public_key)`), ensuring only one insert succeeds while the second receives a unique violation and rolls back cleanly with `409 Conflict`. Database connection errors trigger full transaction rollback without state corruption.
 
 ---
 
@@ -201,10 +203,11 @@ Authentication proves possession of the private key corresponding to a registere
     │                                              │     - SUCCESS:        │
     │                                              │       Mark used = true│
     │                                              │       Create session  │
+    │                                              │       (Commit TX)     │
     │                                              │     - FAILURE:        │
     │                                              │       Increment       │
     │                                              │       failed_attempts │
-    │                                              │       (Commit counter)│
+    │                                              │       (Commit TX)     │
     │─────────────────────────────────────────────►│                       │
     │ 11. 200 OK + Set-Cookie (Success)            │                       │
     │     or 401 Unauthorized (Failure)            │                       │
@@ -217,7 +220,7 @@ Authentication proves possession of the private key corresponding to a registere
 3. **In-Transaction Signature Verification**: Ed25519 signature verification (`crypto/ed25519.Verify`) over `challenge_bytes || []byte("marten-auth-v1") || public_key_bytes` is executed *while the row is locked* inside the database transaction.
 4. **Deterministic Outcome Handling**:
    - **On Success**: The challenge row is updated (`used = true`), the session token SHA-256 hash is inserted into the `sessions` table, and the transaction commits atomically. Multiple concurrent requests for the same challenge will see `used = true` on the second attempt and fail safely.
-   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction (or via a discrete persistence statement). If `failed_attempts` reaches 3, the challenge is automatically marked `used = true` (permanently locked out). This prevents an attacker from spamming unlimited signature attempts against a single challenge while ensuring a single mistyped signature does not instantly invalidate a legitimate user's challenge.
+   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and **committed within the same transaction**. If `failed_attempts` reaches 3, the transaction updates `used = true` to lock out the challenge. The transaction commits and returns `401 Unauthorized`.
 5. **Anti-Enumeration**: Unknown public keys trigger a constant-time dummy verification and return generic `401 Unauthorized`.
 
 ---
