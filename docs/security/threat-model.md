@@ -1,7 +1,7 @@
 # Threat Model: Identity and Authentication
 
 ## Overview
-This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage.
+This threat model analyzes the security architecture of Marten's identity and authentication system (Sprint 1), covering private key management, registration nonce-based proof of possession, challenge-response authentication, session handling, and server-side data storage. All residual risks are explicitly acknowledged.
 
 ---
 
@@ -31,7 +31,7 @@ This threat model analyzes the security architecture of Marten's identity and au
 |  | - /api/v1/identities/nonce                      |                              |
 |  | - /api/v1/identities (Nonce POP verification)   |                              |
 |  | - /api/v1/auth/challenge (Anti-enumeration)     |                              |
-|  | - /api/v1/auth/verify (Atomic TX + crypto/ed25) |                              |
+|  | - /api/v1/auth/verify (Deterministic Atomic TX) |                              |
 |  +-------------------------------------------------+                              |
 |                           |                                                       |
 |                           v                                                       |
@@ -55,8 +55,8 @@ This threat model analyzes the security architecture of Marten's identity and au
 | Passphrase | Memory (transient during unlock) | **Critical** | Never stored anywhere |
 | Ed25519 Public Key | Browser + PostgreSQL `identities` table | **Public** | Intentionally public identifier |
 | Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, consumed atomically via `SELECT ... FOR UPDATE` |
-| Registration Signature | Ephemeral during registration request | **Medium** | Verified against `"marten-register-v1" || nonce || public_key || display_name` |
-| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, consumed atomically via `SELECT ... FOR UPDATE` |
+| Registration Signature | Ephemeral during registration request | **Medium** | Verified against canonical payload: `"marten-register-v1" || nonce || public_key || display_name` |
+| Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, consumed conditionally upon successful verification |
 | Session Token (Raw) | Browser Cookie (`__Host-marten_session`, `HttpOnly`, `Secure`, `SameSite=Strict`) | **High** | Never stored on server; transmitted over `.onion` only |
 | Session Token Hash | PostgreSQL `sessions` table (`token_hash`) | **Medium** | SHA-256 hash stored; raw token cannot be derived from DB dump |
 
@@ -64,7 +64,7 @@ This threat model analyzes the security architecture of Marten's identity and au
 
 ## 3. Threat Analysis & Mitigations
 
-### 3.1 Private Key Theft & XSS Reality
+### 3.1 Private Key Theft & Active XSS Exposure
 - **Description**: An attacker attempts to acquire the user's Ed25519 private key.
 - **Attack Vector**: Cross-Site Scripting (XSS), physical device access, malicious browser extensions, or compromised supply chain.
 - **Impact**: Full compromise of the pseudonymous identity; attacker can sign messages and authenticate as the user.
@@ -72,27 +72,27 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Private keys are never stored in plaintext in `localStorage` or `IndexedDB`.
   - Keys are encrypted at rest using AES-256-GCM with a user-supplied passphrase (PBKDF2-HMAC-SHA256, 210,000 iterations).
   - Private key bytes reside in browser memory only during transient signing operations.
-- **Residual Risk**: **High if XSS occurs.** Encrypted storage protects data at rest against passive dumps, but malicious JavaScript executing while the user is unlocked can intercept signing operations or exfiltrate decrypted key material. Marten explicitly documents that browser-based client security assumes a trustworthy browser execution environment.
+- **Residual Risk**: **High.** Encrypted storage provides protection against passive data inspection at rest and offline brute-forcing (dependent on passphrase strength), but **it does not protect against active XSS**. A malicious script executing while the user is unlocked can intercept signing operations or exfiltrate decrypted keys from memory. Client-side security assumes a trustworthy browser runtime.
 
 ### 3.2 Public-Key Registration Squatting & Replay (Nonce-Based POP)
 - **Description**: An attacker registers a public key belonging to another user or replays a registration request.
 - **Attack Vector**: API request to `POST /api/v1/identities` without proof of possession or via replayed signature.
 - **Impact**: Unauthorized identity registration or squatting.
 - **Mitigations**:
-  - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL).
+  - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound to the specific public key).
   - The client signs a canonical payload: `"marten-register-v1" || nonce || public_key || display_name`.
   - The server atomically consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
-- **Residual Risk**: None.
+- **Residual Risk**: Negligible. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce.
 
-### 3.3 Replay Attacks & Challenge Race Conditions
+### 3.3 Replay Attacks & Challenge Verification Concurrency
 - **Description**: An attacker intercepts a valid signed challenge or attempts concurrent reuse.
 - **Attack Vector**: Network sniffing or race conditions.
-- **Impact**: Unauthorized session creation or challenge invalidation.
+- **Impact**: Unauthorized session creation or challenge manipulation.
 - **Mitigations**:
   - Challenges are cryptographically random 32-byte values generated via `crypto/rand`.
   - Challenges have a strict 60-second expiration (`expires_at`).
-  - **Atomic database transaction**: Challenge verification uses `SELECT ... FOR UPDATE` to lock and consume the challenge (`used = true`) atomically, preventing concurrent successful reuse.
-- **Residual Risk**: Zero within the 60-second window.
+  - **Deterministic Atomic Transaction**: Challenge verification locks the row (`SELECT ... FOR UPDATE`), verifies state and signature inside the transaction, and marks `used = true` only upon successful verification. Failed signatures do not burn the challenge prematurely (preventing malicious invalidation), while bounded failed attempts (`failed_attempts < 3`) protect against brute-force attacks.
+- **Residual Risk**: Low. A malicious intermediary who intercepts a challenge could submit invalid signatures up to the `failed_attempts` limit (3 attempts), after which the challenge is invalidated; the legitimate user can simply request a fresh challenge.
 
 ### 3.4 Challenge Interception & Cross-Protocol Signature Reuse
 - **Description**: An attacker tricks a user into signing a challenge intended for another purpose or network.
@@ -112,7 +112,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Cookies are configured with `HttpOnly` and `SameSite=Strict`.
   - Raw session tokens are never stored in the database; only their SHA-256 hashes (`token_hash`) are persisted.
   - Transport is exclusively over Tor v3 Onion Services.
-- **Residual Risk**: Advanced memory scraping or local client compromise.
+- **Residual Risk**: Moderate under active XSS (as session cookies without `__Host-` are protected by `HttpOnly`, but XSS can still issue fetch requests carrying the cookie). `SameSite=Strict` and onion isolation mitigate cross-site risks.
 
 ### 3.6 Session Fixation
 - **Description**: An attacker forces a user to authenticate using a pre-determined session token.
@@ -140,7 +140,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Session tokens are 32 random bytes (256 bits of entropy), making brute-force mathematically infeasible.
   - Challenge issuance endpoints implement anti-enumeration measures (uniform responses / dummy verification paths for unknown public keys).
   - Layered rate limiting (per-public-key limits + global challenge capacity caps) and background cleanup goroutines protect against challenge bombing.
-- **Residual Risk**: Distributed resource attacks, mitigated by global memory bounds.
+- **Residual Risk**: Low, but distributed denial of service remains a general infrastructural challenge inherent to web services.
 
 ### 3.9 Database Compromise
 - **Description**: An attacker gains read access to the PostgreSQL database.
@@ -152,13 +152,14 @@ This threat model analyzes the security architecture of Marten's identity and au
   - Public keys and display names are public by nature.
 - **Residual Risk**: Exposure of public keys and session hashes (which cannot be reversed to raw tokens).
 
-### 3.10 Timing Attacks
+### 3.10 Timing Side-Channels
 - **Description**: An attacker measures signature verification response times to infer valid keys or signatures.
 - **Attack Vector**: Statistical timing analysis.
 - **Impact**: Cryptographic weakening.
 - **Mitigations**:
   - Go's standard library `crypto/ed25519.Verify` utilizes constant-time comparison routines for signature verification.
-- **Residual Risk**: None.
+  - Dummy verification paths mitigate timing leaks for unknown public keys.
+- **Residual Risk**: Low, though network jitter over Tor inherently introduces timing noise that masks application-layer micro-timing.
 
 ---
 

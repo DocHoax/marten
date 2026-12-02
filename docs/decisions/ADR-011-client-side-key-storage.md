@@ -13,8 +13,8 @@ Store the private key in client-side IndexedDB encrypted with AES-256-GCM, using
 - **Backup Format:** Versioned JSON export containing salt, IV, ciphertext, and public key, authenticated via **AES-GCM Additional Authenticated Data (AAD)** (`{ version: 1, algorithm, kdf, iterations, salt, iv, ciphertext, public_key }`).
 - **Passphrase Handling:** Never stored; held in memory only during active unlock sessions.
 
-### Security Limitations Acknowledged
-Encrypted IndexedDB storage protects data at rest against passive dumps, but **it does not prevent XSS exfiltration**. Malicious JavaScript executing while the user is unlocked can intercept signing operations or access decrypted keys in memory.
+### Security Limitations & XSS Reality Acknowledged
+Encrypted IndexedDB storage protects data at rest against passive disk inspection or unencrypted local storage dumps, but **it does not prevent XSS exfiltration**. Malicious JavaScript executing while the user is unlocked can intercept signing operations or access decrypted keys in memory.
 
 ## Consequences
 ### Positive

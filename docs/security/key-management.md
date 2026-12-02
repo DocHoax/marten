@@ -1,6 +1,6 @@
 # Key Management Specification: Client-Side Ed25519 Custody & Storage
 
-**Version:** 3.0  
+**Version:** 4.0  
 **Scope:** Key generation, passphrase-encrypted storage (AES-256-GCM + PBKDF2), AAD-authenticated backups, and multi-device revocation  
 
 ---
@@ -14,22 +14,35 @@ Marten identities are Ed25519 keypairs generated entirely client-side. The priva
 ## 2. Key Generation
 
 - **Algorithm:** Ed25519 (RFC 8032)
-- **Library:** `@noble/ed25519` (v2.1.0+, audited by Cure53, zero-dependency, pure JS/TS).
+- **Library:** `@noble/ed25519` (Pinned exactly to version `2.2.2`, audited by Cure53, zero-dependency, pure JS/TS).
 - **Key Size:** 256-bit private scalar, 32-byte compressed public key.
-- **Generation Method:** 32 cryptographically secure random bytes generated via `crypto.getRandomValues()` serve as the private scalar, from which the public key point is derived.
+- **Generation Method:** 32 cryptographically random bytes generated via `crypto.getRandomValues()` serve as the private scalar, from which the public key point is derived.
 
 ---
 
-## 3. Key Storage Architecture & Resolving Incompatibilities
+## 3. Key Storage Architecture & XSS Limitations
 
 - **Selected Approach:** Extractable key material, immediately encrypted at rest in IndexedDB using AES-256-GCM (key derived via PBKDF2-HMAC-SHA256, 210,000 iterations, 16-byte random salt, 12-byte IV).
 - **Passphrase Handling:** Supplied by the user during identity creation. The passphrase is never stored; it is held in browser memory only during active unlock sessions and cleared immediately upon signing or timeout.
+- **Critical Security Caveat (XSS):** Encrypted IndexedDB storage protects data at rest against passive disk inspection or unencrypted local storage dumps. **It does not prevent XSS.** A malicious script executing on the page can intercept signing operations or access decrypted keys in browser memory. Client-side key custody assumes a trustworthy browser runtime.
 
 ---
 
 ## 4. Versioned Backup and Recovery Format (with AES-GCM AAD)
 
-Users can export their identity as an encrypted backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. The AAD byte string includes the version, algorithm, kdf parameters, iterations, and public key:
+Users can export their identity as an encrypted backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. 
+
+### Canonical AAD Serialization Format
+The AAD byte string is strictly constructed in a canonical order before being passed to AES-GCM decryption/encryption:
+1. `version`: uint32 big-endian (4 bytes)
+2. `algorithm`: UTF-8 string bytes (null-terminated or fixed length)
+3. `kdf`: UTF-8 string bytes
+4. `iterations`: uint32 big-endian (4 bytes)
+5. `salt`: raw bytes (16 bytes)
+6. `iv`: raw bytes (12 bytes)
+7. `public_key`: raw bytes (32 bytes)
+
+If any metadata header is modified by an attacker, AES-GCM decryption fails with an authentication tag mismatch, rejecting the tampered backup file immediately.
 
 ```json
 {
@@ -60,9 +73,9 @@ Users can export their identity as an encrypted backup file (e.g., `.json`). To 
 
 ## 6. Comparison of Storage Alternatives
 
-| Approach | XSS Resistance | Recoverability | Tor Browser Compat | Recommendation |
-|---|---|---|---|---|
-| `localStorage` plaintext | ❌ Vulnerable | ✅ | ✅ | **Never** |
-| `IndexedDB` plaintext | ❌ Vulnerable | ✅ | ✅ | **Never** |
-| Non-extractable CryptoKey (IndexedDB) | ✅ Device-bound | ❌ No backup | ✅ | **Rejected** (incompatible with portable backups) |
-| **Passphrase-encrypted in IndexedDB** | ✅ With strong passphrase | ✅ Via AAD-authenticated export | ✅ | **Selected** |
+| Approach | XSS Resistance | Protection at Rest | Recoverability | Tor Browser Compat | Recommendation |
+|---|---|---|---|---|---|
+| `localStorage` plaintext | ❌ Vulnerable | ❌ None | ✅ | ✅ | **Never** |
+| `IndexedDB` plaintext | ❌ Vulnerable | ❌ None | ✅ | ✅ | **Never** |
+| Non-extractable CryptoKey (IndexedDB) | ✅ Device-bound | ✅ Hardware-backed | ❌ No backup | ✅ | **Rejected** (incompatible with portable backups) |
+| **Passphrase-encrypted in IndexedDB** | ❌ Vulnerable to active XSS | ✅ AES-256-GCM | ✅ Via AAD-authenticated export | ✅ | **Selected** |
