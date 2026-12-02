@@ -1,36 +1,15 @@
-
-# ADR-001: Modular Monolith Architecture
+# Architecture Decision Record: End-to-End Encryption for Private Messaging
 
 ## Status
 Accepted
 
 ## Context
-
-Marten requires multiple business domains including identity,
-communities, discussions, messaging, moderation and notifications.
-
-The project is initially developed by a small engineering team.
+Private messaging between users requires confidentiality against server compromise or interception.
 
 ## Decision
-
-Use a modular monolith implemented in Go.
-
-Each business domain must have clearly defined responsibilities
-and application interfaces.
+Implement an established Signal Protocol implementation for all direct and group private messaging, ensuring forward secrecy and post-compromise security.
 
 ## Consequences
-
-Positive:
-- Simpler deployment.
-- Easier local development.
-- Straightforward transactions.
-- Reduced infrastructure complexity.
-
-Negative:
-- Modules share a deployment lifecycle.
-- Architectural boundaries require discipline.
-
-## Future considerations
-
-Individual modules may be extracted into independent services
-only when measurable engineering requirements justify doing so.
+- Uncompromised confidentiality for private conversations.
+- Zero server visibility into message contents.
+- Cryptographic security guarantees backed by established protocols.

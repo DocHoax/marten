@@ -1,36 +1,15 @@
-
-# ADR-001: Modular Monolith Architecture
+# Architecture Decision Record: PostgreSQL Database
 
 ## Status
 Accepted
 
 ## Context
-
-Marten requires multiple business domains including identity,
-communities, discussions, messaging, moderation and notifications.
-
-The project is initially developed by a small engineering team.
+Marten requires a robust, relational data store for structured platform data with strong consistency and ACID guarantees.
 
 ## Decision
-
-Use a modular monolith implemented in Go.
-
-Each business domain must have clearly defined responsibilities
-and application interfaces.
+Use PostgreSQL as the single primary source of truth, managed via pgx and golang-migrate, with type-safe query generation via sqlc.
 
 ## Consequences
-
-Positive:
-- Simpler deployment.
-- Easier local development.
-- Straightforward transactions.
-- Reduced infrastructure complexity.
-
-Negative:
-- Modules share a deployment lifecycle.
-- Architectural boundaries require discipline.
-
-## Future considerations
-
-Individual modules may be extracted into independent services
-only when measurable engineering requirements justify doing so.
+- Reliable relational data integrity.
+- Type safety and performance in database interactions.
+- Clear migration path for schema evolution.

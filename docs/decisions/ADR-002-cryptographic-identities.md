@@ -1,36 +1,15 @@
-
-# ADR-001: Modular Monolith Architecture
+# Architecture Decision Record: Cryptographic Identities
 
 ## Status
 Accepted
 
 ## Context
-
-Marten requires multiple business domains including identity,
-communities, discussions, messaging, moderation and notifications.
-
-The project is initially developed by a small engineering team.
+Marten is a privacy-first, pseudonymous discussion platform. Users require secure cryptographic identities without centralized account registration or email/password collection.
 
 ## Decision
-
-Use a modular monolith implemented in Go.
-
-Each business domain must have clearly defined responsibilities
-and application interfaces.
+Use Ed25519 digital signatures for cryptographic identities and client-side key generation and signing. Private keys never leave the client.
 
 ## Consequences
-
-Positive:
-- Simpler deployment.
-- Easier local development.
-- Straightforward transactions.
-- Reduced infrastructure complexity.
-
-Negative:
-- Modules share a deployment lifecycle.
-- Architectural boundaries require discipline.
-
-## Future considerations
-
-Individual modules may be extracted into independent services
-only when measurable engineering requirements justify doing so.
+- True pseudonymous participation without PII.
+- Cryptographically verifiable authorship.
+- Zero server-side password storage risk.
