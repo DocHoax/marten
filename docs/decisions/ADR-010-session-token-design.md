@@ -4,7 +4,7 @@
 Pending Review
 
 ## Context
-After successful authentication, the server must maintain session state so the client does not need to sign every request. Sessions must be secure against XSS, network sniffing, CSRF, and database leakage.
+After successful authentication, the server must maintain session state so the client does not need to sign every request. Sessions must be secure against network sniffing, CSRF, and database leakage, while acknowledging that active XSS can still issue authenticated requests via browser fetch capabilities.
 
 ## Decision
 - Generate 32 cryptographically random bytes using `crypto/rand`, hex-encoded into a 64-character opaque token.

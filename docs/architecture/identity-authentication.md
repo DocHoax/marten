@@ -1,8 +1,8 @@
 # Marten Architecture Proposal — Sprint 1: Identity and Authentication
 
-**Version:** 9.0  
+**Version:** 10.0  
 **Scope:** Identity registration (with Nonce-Based Proof of Possession), Ed25519 challenge-response authentication, session management, and key security  
-**Status:** Pending Review — single-transaction registration failure persistence applied  
+**Status:** Pending Review — comprehensive Unicode whitespace and category `Zs` validation applied  
 
 ---
 
@@ -22,7 +22,7 @@ An identity transitions through the following states:
 2. **Registration (with Nonce-Based Proof of Possession):** To prevent public-key squatting and replay attacks during registration:
    - Client requests a registration nonce (`POST /api/v1/identities/nonce`).
    - Server generates a short-lived (60s), single-use random nonce bound explicitly to the requesting public key and registration purpose.
-   - Client normalizes the display name (Unicode NFC, strict rejection of control characters/whitespace violations), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
+   - Client normalizes the display name (Unicode NFC, strict rejection of control characters/zero-width formatting/category `Zs` whitespace violations), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
    - Client submits registration (`POST /api/v1/identities`).
 3. **Active Identity:** The user authenticates via challenge-response to establish a session, allowing them to participate in discussions.
 4. **Key Rotation (Out of Scope for Sprint 1):** Future milestones may allow linking a new public key to an existing identity via cryptographic proof. For Sprint 1, each keypair represents a distinct identity.
@@ -53,7 +53,7 @@ To prevent replay attacks and squatting during registration:
     │◄─────────────────────────────────────────────│                       │
     │                                              │                       │
     │ 4. Normalize display name (NFC,              │                       │
-    │    reject control/whitespace/length faults)  │                       │
+    │    reject control/Zs-whitespace/length faults│                       │
     │    Sign canonical binary payload:            │                       │
     │    [domain_len(1B: 18)][domain(18B)]         │                       │
     │    [nonce(32B)][pubkey(32B)]                 │                       │
@@ -94,33 +94,50 @@ To prevent ambiguity, truncation, or malleability attacks, the signed byte array
 
 ### Deterministic Display-Name Validation & Sanitization Rules
 To ensure 100% identical validation across JavaScript (client) and Go (server):
-1. **Unicode Normalization:** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` in JavaScript and `norm.NFC.String()` in Go.
-2. **Whitespace & Control Character Rejection:** 
-   - Leading and trailing whitespace characters (Unicode General Category `Zs`, plus `\t`, `\n`, `\r`) are **rejected** (not trimmed) with a `400 Bad Request`.
-   - Control characters (Unicode General Category `Cc`, `Cf`), zero-width spaces (`​`, `‌`, `‍`, `﻿`), and directional formatting characters are strictly **rejected** (`400 Bad Request`).
-3. **Dual Length Limits (Characters & Bytes):**
+1. **Unicode Normalization (NFC):** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` in JavaScript and `norm.NFC.String()` in Go. Non-valid UTF-8 byte sequences are rejected immediately (`400 Bad Request`).
+2. **Comprehensive Whitespace & Control Character Rejection:** 
+   - **Leading and trailing whitespace rejection:** Display names must not begin or end with any Unicode character falling into General Category `Zs` (Separator, Space — including space ` `, non-breaking space ` `, ogham space mark, en/em spaces, thin space, ideographic space, etc.), nor with ASCII control whitespace (`\t`, `\n`, `\r`, `\v`, `\f`). If any leading or trailing whitespace character is detected, the request is rejected (`400 Bad Request`). Input is never silently trimmed.
+   - **Control & Zero-Width Rejection:** Control characters (General Category `Cc`, `Cf`), zero-width spaces (`​`, `‌`, `‍`, `﻿`), and directional formatting characters are strictly rejected (`400 Bad Request`).
+3. **Dual Length Limits (Code Points & Bytes):**
    - Maximum **64 Unicode code points** (Runes).
    - Maximum **64 bytes** when UTF-8 encoded.
    - If either limit is exceeded, the request is rejected (`400 Bad Request`).
 4. **Empty Display Names:** Empty display names (0 code points, 0 length bytes) are explicitly valid for users wishing absolute anonymity. When empty, `name_len` is `0x0000` and 0 name bytes follow.
 5. **Display Name Uniqueness:** Display names are **not** globally unique. Multiple independent identities may share the same display name; identity uniqueness is anchored exclusively in the Ed25519 public key.
 
-**Go validation & serialization reference:**
+**Go validation & serialization reference (Enforcing full Category `Zs` and control character checks):**
 ```go
 func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyBytes []byte) ([]byte, error) {
+    if !utf8.ValidString(displayName) {
+        return nil, errors.New("display name must be valid UTF-8")
+    }
     if !norm.NFC.IsString(displayName) {
         return nil, errors.New("display name must be NFC normalized")
     }
-    for _, r := range displayName {
-        if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '​' || r == '‌' || r == '‍' || r == '﻿' {
-            return nil, errors.New("display name contains forbidden control or zero-width characters")
+    runes := []rune(displayName)
+    if len(runes) > 0 {
+        firstRune := runes[0]
+        lastRune := runes[len(runes)-1]
+        if unicode.Is(unicode.Zs, firstRune) || unicode.IsSpace(firstRune) || unicode.IsControl(firstRune) {
+            return nil, errors.New("display name cannot begin with whitespace or control characters")
+        }
+        if unicode.Is(unicode.Zs, lastRune) || unicode.IsSpace(lastRune) || unicode.IsControl(lastRune) {
+            return nil, errors.New("display name cannot end with whitespace or control characters")
         }
     }
-    if strings.HasPrefix(displayName, " ") || strings.HasSuffix(displayName, " ") || strings.HasPrefix(displayName, "\t") || strings.HasSuffix(displayName, "\t") {
-        return nil, errors.New("display name cannot have leading or trailing whitespace")
+    for _, r := range displayName {
+        if unicode.IsControl(r) || unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zs, r) && r != ' ' {
+            // Allow ordinary space ' ', but reject other Zs whitespace (non-breaking, ideographic, etc.) or control/format chars
+            if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+                return nil, errors.New("display name contains forbidden control or format characters")
+            }
+        }
+        if r == '​' || r == '‌' || r == '‍' || r == '﻿' || r == '\t' || r == '\n' || r == '\r' || r == '\v' || r == '\f' {
+            return nil, errors.New("display name contains forbidden zero-width or whitespace characters")
+        }
     }
     nameBytes := []byte(displayName)
-    if len(nameBytes) > 64 || utf8.RuneCountInString(displayName) > 64 {
+    if len(nameBytes) > 64 || len(runes) > 64 {
         return nil, errors.New("display name exceeds 64 characters or bytes")
     }
     domain := []byte("marten-register-v1")
@@ -220,7 +237,7 @@ Authentication proves possession of the private key corresponding to a registere
 3. **In-Transaction Signature Verification**: Ed25519 signature verification (`crypto/ed25519.Verify`) over `challenge_bytes || []byte("marten-auth-v1") || public_key_bytes` is executed *while the row is locked* inside the database transaction.
 4. **Deterministic Outcome Handling**:
    - **On Success**: The challenge row is updated (`used = true`), the session token SHA-256 hash is inserted into the `sessions` table, and the transaction commits atomically. Multiple concurrent requests for the same challenge will see `used = true` on the second attempt and fail safely.
-   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and **committed within the same transaction**. If `failed_attempts` reaches 3, the transaction updates `used = true` to lock out the challenge. The transaction commits and returns `401 Unauthorized`.
+   - **On Failure (Invalid Signature)**: The challenge row is **not** marked `used = true`. Instead, `failed_attempts = failed_attempts + 1` is incremented and committed within the transaction. If `failed_attempts` reaches 3, the transaction updates `used = true` to lock out the challenge. The transaction commits and returns `401 Unauthorized`.
 5. **Anti-Enumeration**: Unknown public keys trigger a constant-time dummy verification and return generic `401 Unauthorized`.
 
 ---
