@@ -1,17 +1,29 @@
-# ADR-010: Session Token Design and Security
+# ADR-010: Opaque Session Token Design
 
 ## Status
-Proposed
+Approved
 
 ## Context
-Marten needs a session management mechanism that links authenticated requests to a registered Ed25519 identity without exposing session identifiers to XSS or CSRF, and without storing plaintext session tokens in the database.
+After successful authentication, the server must maintain session state so the client does not need to sign every request. Sessions must be secure against XSS, network sniffing, CSRF, and database leakage.
 
 ## Decision
-1. **Token Generation:** Generate 32-byte cryptographically random tokens via `crypto/rand`.
-2. **Database Storage:** Store only the `SHA-256` hash of the token (`sessions.token_hash`). Raw tokens are never persisted in PostgreSQL.
-3. **Delivery:** Deliver tokens via `HttpOnly; SameSite=Strict` cookies.
-4. **Revocation:** Support explicit server-side invalidation by deleting the session record on logout.
+- Generate 32 cryptographically random bytes using `crypto/rand`, hex-encoded into a 64-character opaque token.
+- Store only `SHA-256(token)` in the server-side `sessions` database table. Raw tokens are never persisted in the database.
+- Issue cookies using the `__Host-` prefix (`__Host-marten_session`), enforcing `HttpOnly`, `Secure`, `SameSite=Strict`, and `Path=/`.
+- Enforce an **absolute 24-hour expiration** (server-configurable). Sliding expiration is explicitly rejected to maintain strict session boundaries.
+- Support multiple active sessions per identity (independent sessions per device/browser).
+- Revocation via `POST /api/v1/auth/logout` (deletes session row).
+- CSRF protection relies primarily on `SameSite=Strict` and origin isolation over Tor v3 Onion Services, reinforced by `Origin` header validation on state-changing requests.
+
+### Database Compromise Mitigation
+If the PostgreSQL database is compromised (e.g., via dump or SQL injection), an attacker obtains only `SHA-256` session hashes, not raw tokens. Due to the preimage resistance of SHA-256, these hashes cannot be reversed to valid session tokens.
 
 ## Consequences
-- **Positive:** Database compromise does not expose active session tokens; XSS cannot read cookies via JavaScript; CSRF is prevented by `SameSite=Strict`.
-- **Negative:** Session state is centralized in the database (lookup required per authenticated request).
+### Positive
+- High security against database token dumps.
+- Strict session lifecycle bounded by absolute 24h expiration.
+- Robust cookie attributes (`__Host-` prefix).
+
+### Negative / Trade-offs
+- Users must re-authenticate every 24 hours.
+- Server-side session state requires database storage lookup per authenticated request.

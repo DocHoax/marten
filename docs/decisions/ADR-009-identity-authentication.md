@@ -1,17 +1,32 @@
-# ADR-009: Ed25519 Cryptographic Identities and Challenge-Response Authentication
+# ADR-009: Ed25519 Challenge-Response Authentication Protocol
 
 ## Status
-Proposed
+Approved
 
 ## Context
-Marten requires a secure, privacy-first authentication system that operates over Tor v3 onion services without collecting PII (emails, passwords, phone numbers). The system must prevent unauthorized impersonation while ensuring private keys never leave the user's device.
+Marten is a privacy-first pseudonymous platform requiring authentication without passwords or PII. Users hold Ed25519 keypairs generated client-side. The server must verify that a user controls the private key corresponding to a registered public key, without the private key ever being transmitted.
 
 ## Decision
-1. **Identities:** Use Ed25519 keypairs generated client-side. The 32-byte public key serves as the unique identifier.
-2. **Authentication:** Implement a single-use, time-bound (60s) challenge-response protocol with server-side atomic challenge consumption and purpose string binding (`"marten-auth-v1"`).
-3. **Sessions:** Use 32-byte cryptographically random session tokens with `SHA-256` hashing on the server and `HttpOnly; SameSite=Strict` cookies.
-4. **Key Storage:** Store private keys encrypted at rest in IndexedDB using AES-256-GCM, derived via PBKDF2 from a user-supplied passphrase.
+Use a robust two-step challenge-response protocol with atomic database transaction locking:
+1. Client requests a 32-byte cryptographically random challenge bound to their public key with a 60-second expiry (`POST /api/v1/auth/challenge`).
+2. Client signs `challenge_bytes || "marten-auth-v1" || public_key_bytes` using their private key.
+3. Client submits `POST /api/v1/auth/verify`.
+4. The server executes an atomic database transaction: `SELECT ... FOR UPDATE` on the challenge row, checks `used = false` and `expires_at > NOW()`, and immediately marks `used = true`.
+5. The server verifies the Ed25519 signature using Go's standard library `crypto/ed25519.Verify`.
+6. On success, the server issues an opaque session token and sets a secure cookie.
+
+### Purpose String Binding
+The signed payload includes the explicit purpose string `"marten-auth-v1"`. This prevents cross-protocol signature reuse attacks where a signature generated for one protocol purpose could be replayed against another.
+
+### Atomic Challenge Consumption Rationale
+Consuming the challenge (`used = true`) *before* signature verification within a locked transaction prevents concurrent replay attacks and timing race conditions. If an invalid signature is submitted, the challenge remains consumed, bounding brute-force attempts and preventing oracle attacks.
 
 ## Consequences
-- **Positive:** Absolute user privacy; zero PII collection; immune to password database leaks; cryptographically provable authorship.
-- **Negative:** Lost keys cannot be recovered by the server; users must manage their own key backups.
+### Positive
+- No password storage or PII required.
+- Cryptographically strong proof of possession.
+- Immune to replay attacks and challenge race conditions.
+
+### Negative / Trade-offs
+- Losing the private key means permanent identity loss with no server-side recovery.
+- Consuming challenges on invalid signature attempts requires clients to request a fresh challenge upon authentication failure.
