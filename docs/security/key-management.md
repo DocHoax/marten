@@ -1,7 +1,7 @@
 # Key Management Specification: Client-Side Ed25519 Custody & Storage
 
-**Version:** 2.0  
-**Scope:** Key generation, passphrase-encrypted storage, versioned backup/recovery, and multi-device revocation  
+**Version:** 3.0  
+**Scope:** Key generation, passphrase-encrypted storage (AES-256-GCM + PBKDF2), AAD-authenticated backups, and multi-device revocation  
 
 ---
 
@@ -22,20 +22,14 @@ Marten identities are Ed25519 keypairs generated entirely client-side. The priva
 
 ## 3. Key Storage Architecture & Resolving Incompatibilities
 
-Previous architectural drafts incorrectly conflated non-extractable Web Crypto `CryptoKey` objects with portable key backups. In web browsers, a non-extractable `CryptoKey` cannot be exported to raw bytes, making local backup files impossible.
-
-- **Selected Approach:** We use **extractable key material, immediately encrypted for storage and backup**.
-- **Storage Location:** IndexedDB (client-side structured storage).
-- **Encryption Scheme:**
-  - **KDF:** PBKDF2-HMAC-SHA256 with **210,000 iterations** and a 16-byte random salt generated via `crypto.getRandomValues()`.
-  - **Cipher:** AES-256-GCM with a 12-byte random IV.
-  - **Passphrase:** Supplied by the user during identity creation. The passphrase is never stored; it is held in browser memory only during active unlock sessions and cleared immediately upon signing or timeout.
+- **Selected Approach:** Extractable key material, immediately encrypted at rest in IndexedDB using AES-256-GCM (key derived via PBKDF2-HMAC-SHA256, 210,000 iterations, 16-byte random salt, 12-byte IV).
+- **Passphrase Handling:** Supplied by the user during identity creation. The passphrase is never stored; it is held in browser memory only during active unlock sessions and cleared immediately upon signing or timeout.
 
 ---
 
-## 4. Versioned Backup and Recovery Format
+## 4. Versioned Backup and Recovery Format (with AES-GCM AAD)
 
-Users can export their identity as an encrypted backup file (e.g., `.json`). The backup file is structured with explicit versioning and metadata to support future algorithm or KDF upgrades:
+Users can export their identity as an encrypted backup file (e.g., `.json`). To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. The AAD byte string includes the version, algorithm, kdf parameters, iterations, and public key:
 
 ```json
 {
@@ -60,7 +54,7 @@ Users can export their identity as an encrypted backup file (e.g., `.json`). The
 
 - **Multiple Devices:** Users can import their encrypted backup onto multiple devices using the same passphrase.
 - **Independent Sessions:** Each device establishes its own session via challenge-response authentication. Sessions are tracked independently in the server's `sessions` table.
-- **Revocation:** A user can revoke a specific session via `POST /api/v1/auth/logout`. Future milestones will add a dashboard showing all active device sessions with individual revocation buttons.
+- **Revocation:** A user can revoke a specific session via `POST /api/v1/auth/logout`. Each active device session has its own session token and record, enabling independent per-device revocation.
 
 ---
 
@@ -71,4 +65,4 @@ Users can export their identity as an encrypted backup file (e.g., `.json`). The
 | `localStorage` plaintext | ❌ Vulnerable | ✅ | ✅ | **Never** |
 | `IndexedDB` plaintext | ❌ Vulnerable | ✅ | ✅ | **Never** |
 | Non-extractable CryptoKey (IndexedDB) | ✅ Device-bound | ❌ No backup | ✅ | **Rejected** (incompatible with portable backups) |
-| **Passphrase-encrypted in IndexedDB** | ✅ With strong passphrase | ✅ Via versioned export | ✅ | **Selected** |
+| **Passphrase-encrypted in IndexedDB** | ✅ With strong passphrase | ✅ Via AAD-authenticated export | ✅ | **Selected** |

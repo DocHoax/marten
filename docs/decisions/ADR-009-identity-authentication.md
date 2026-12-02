@@ -1,13 +1,13 @@
 # ADR-009: Ed25519 Challenge-Response Authentication Protocol
 
 ## Status
-Approved
+Pending Review
 
 ## Context
 Marten is a privacy-first pseudonymous platform requiring authentication without passwords or PII. Users hold Ed25519 keypairs generated client-side. The server must verify that a user controls the private key corresponding to a registered public key, without the private key ever being transmitted.
 
 ## Decision
-Use a robust two-step challenge-response protocol with atomic database transaction locking:
+Use a robust two-step challenge-response authentication protocol with atomic database transaction locking:
 1. Client requests a 32-byte cryptographically random challenge bound to their public key with a 60-second expiry (`POST /api/v1/auth/challenge`).
 2. Client signs `challenge_bytes || "marten-auth-v1" || public_key_bytes` using their private key.
 3. Client submits `POST /api/v1/auth/verify`.
@@ -18,8 +18,8 @@ Use a robust two-step challenge-response protocol with atomic database transacti
 ### Purpose String Binding
 The signed payload includes the explicit purpose string `"marten-auth-v1"`. This prevents cross-protocol signature reuse attacks where a signature generated for one protocol purpose could be replayed against another.
 
-### Atomic Challenge Consumption Rationale
-Consuming the challenge (`used = true`) *before* signature verification within a locked transaction prevents concurrent replay attacks and timing race conditions. If an invalid signature is submitted, the challenge remains consumed, bounding brute-force attempts and preventing oracle attacks.
+### Atomic Challenge Consumption & Invalidation Trade-off
+Consuming the challenge (`used = true`) *before* signature verification within a locked transaction prevents concurrent replay attacks and timing race conditions. If an invalid signature is submitted, the challenge remains consumed. This design choice prevents brute-force / oracle attacks against challenge tokens at the cost of requiring the client to request a fresh challenge upon authentication failure.
 
 ## Consequences
 ### Positive
@@ -29,4 +29,4 @@ Consuming the challenge (`used = true`) *before* signature verification within a
 
 ### Negative / Trade-offs
 - Losing the private key means permanent identity loss with no server-side recovery.
-- Consuming challenges on invalid signature attempts requires clients to request a fresh challenge upon authentication failure.
+- Consuming challenges on invalid signature attempts requires clients to request a fresh challenge upon failure.
