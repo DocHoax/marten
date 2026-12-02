@@ -1,8 +1,8 @@
 # Marten Architecture Proposal — Sprint 1: Identity and Authentication
 
-**Version:** 7.0  
+**Version:** 8.0  
 **Scope:** Identity registration (with Nonce-Based Proof of Possession), Ed25519 challenge-response authentication, session management, and key security  
-**Status:** Pending Review — precise transactional isolation and non-consuming failed-attempt persistence applied  
+**Status:** Pending Review — final transactional isolation, deterministic NFC display-name sanitization, and AAD byte layout applied  
 
 ---
 
@@ -22,7 +22,7 @@ An identity transitions through the following states:
 2. **Registration (with Nonce-Based Proof of Possession):** To prevent public-key squatting and replay attacks during registration:
    - Client requests a registration nonce (`POST /api/v1/identities/nonce`).
    - Server generates a short-lived (60s), single-use random nonce bound explicitly to the requesting public key and registration purpose.
-   - Client normalizes the display name (Unicode NFC), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
+   - Client normalizes the display name (Unicode NFC, strict rejection of control characters/whitespace violations), signs the strict canonical binary payload containing the domain prefix, nonce, public key, and display name.
    - Client submits registration (`POST /api/v1/identities`).
 3. **Active Identity:** The user authenticates via challenge-response to establish a session, allowing them to participate in discussions.
 4. **Key Rotation (Out of Scope for Sprint 1):** Future milestones may allow linking a new public key to an existing identity via cryptographic proof. For Sprint 1, each keypair represents a distinct identity.
@@ -52,7 +52,8 @@ To prevent replay attacks and squatting during registration:
     │    JSON: { nonce }                           │                       │
     │◄─────────────────────────────────────────────│                       │
     │                                              │                       │
-    │ 4. Normalize display name (NFC) &            │                       │
+    │ 4. Normalize display name (Unicode NFC,      │                       │
+    │    reject control/whitespace/length faults)  │                       │
     │    Sign canonical binary payload:            │                       │
     │    [domain_len(1B: 18)][domain(18B)]         │                       │
     │    [nonce(32B)][pubkey(32B)]                 │                       │
@@ -74,10 +75,10 @@ To prevent replay attacks and squatting during registration:
     │                                              │    Check uniqueness   │
     │                                              │    INSERT INTO idents │
     │                                              │    (Commit TX)        │
-    │                                              │    On Failure:        │
+    │                                              │    On Failure (Sig):  │
     │                                              │    UPDATE failed_atts │
     │                                              │    = failed_atts + 1  │
-    │                                              │    (Commit counter TX)│
+    │                                              │    (Commit separate TX)│
     │─────────────────────────────────────────────►│                       │
     │ 9. 201 Created (or 400/409)                  │                       │
     │◄─────────────────────────────────────────────│                       │
@@ -91,45 +92,64 @@ To prevent ambiguity, truncation, or malleability attacks, the signed byte array
 4. **Display Name Length:** 2-byte big-endian unsigned integer (`uint16`) representing the byte length of the display name (`display_name_len`).
 5. **Display Name Bytes:** UTF-8 encoded bytes of the normalized display name.
 
-**Display Name Normalization, Limits & Empty State:**
-- **Normalization:** All display names must be normalized to Unicode Normalization Form C (NFC) prior to signing and verification. Clients and servers must apply `normalize('NFC')` in JavaScript and `norm.NFC.String()` in Go.
-- **Length Limit:** Maximum **64 UTF-8 characters** (and strictly $\le 64$ bytes when UTF-8 encoded). Control characters, zero-width spaces, and leading/trailing whitespace are stripped or rejected.
-- **Empty Display Names:** Empty display names (0 characters, 0 length bytes) are explicitly valid for users wishing absolute anonymity. When empty, `name_len` is `0x0000` and 0 name bytes follow.
-- **Display Name Uniqueness:** Display names are **not** globally unique. Multiple independent identities may share the same display name; identity uniqueness is anchored exclusively in the Ed25519 public key.
+### Deterministic Display-Name Validation & Sanitization Rules
+To ensure 100% identical validation across JavaScript (client) and Go (server):
+1. **Unicode Normalization:** Input display names must be in Unicode Normalization Form C (NFC). The server strictly rejects input that is not pre-normalized to NFC (`400 Bad Request`), preventing canonical equivalence signature bypasses. Clients must execute `.normalize('NFC')` before signing.
+2. **Whitespace & Control Character Rejection:** 
+   - Leading and trailing whitespace characters (Unicode General Category `Zs`, plus `\t`, `\n`, `\r`) are **rejected** (not trimmed) with a `400 Bad Request`.
+   - Control characters (Unicode General Category `Cc`, `Cf`), zero-width spaces (`​`, `‌`, `‍`, `﻿`), and directional formatting characters are strictly **rejected** (`400 Bad Request`).
+3. **Dual Length Limits (Characters & Bytes):**
+   - Maximum **64 Unicode code points** (Runes).
+   - Maximum **64 bytes** when UTF-8 encoded.
+   - If either limit is exceeded, the request is rejected (`400 Bad Request`).
+4. **Empty Display Names:** Empty display names (0 code points, 0 length bytes) are explicitly valid for users wishing absolute anonymity. When empty, `name_len` is `0x0000` and 0 name bytes follow.
+5. **Display Name Uniqueness:** Display names are **not** globally unique. Multiple independent identities may share the same display name; identity uniqueness is anchored exclusively in the Ed25519 public key.
 
-**Go implementation serialization reference:**
+**Go validation & serialization reference:**
 ```go
-domain := []byte("marten-register-v1")
-normName := norm.NFC.String(displayName)
-nameBytes := []byte(normName)
-if len(nameBytes) > 64 || utf8.RuneCountInString(normName) > 64 {
-    return errors.New("display name exceeds 64 characters or bytes")
+func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyBytes []byte) ([]byte, error) {
+    if !norm.NFC.IsString(displayName) {
+        return nil, errors.New("display name must be NFC normalized")
+    }
+    for _, r := range displayName {
+        if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '​' || r == '‌' || r == '‍' || r == '﻿' {
+            return nil, errors.New("display name contains forbidden control or zero-width characters")
+        }
+    }
+    if strings.HasPrefix(displayName, " ") || strings.HasSuffix(displayName, " ") || strings.HasPrefix(displayName, "\t") || strings.HasSuffix(displayName, "\t") {
+        return nil, errors.New("display name cannot have leading or trailing whitespace")
+    }
+    nameBytes := []byte(displayName)
+    if len(nameBytes) > 64 || utf8.RuneCountInString(displayName) > 64 {
+        return nil, errors.New("display name exceeds 64 characters or bytes")
+    }
+    domain := []byte("marten-register-v1")
+    buf := make([]byte, 0, 1+len(domain)+32+32+2+len(nameBytes))
+    buf = append(buf, byte(len(domain))) // 18 -> 0x12
+    buf = append(buf, domain...)
+    buf = append(buf, nonceBytes...)
+    buf = append(buf, pubKeyBytes...)
+    buf = append(buf, byte(len(nameBytes)>>8), byte(len(nameBytes)))
+    buf = append(buf, nameBytes...)
+    return buf, nil
 }
-buf := make([]byte, 0, 1+len(domain)+32+32+2+len(nameBytes))
-buf = append(buf, byte(len(domain))) // 18 -> 0x12
-buf = append(buf, domain...)
-buf = append(buf, nonceBytes...)
-buf = append(buf, pubKeyBytes...)
-nameLenBytes := []byte{byte(len(nameBytes) >> 8), byte(len(nameBytes))}
-buf = append(buf, nameLenBytes...)
-buf = append(buf, nameBytes...)
 ```
 
-### Registration Transaction Semantics & Failure Handling (Resolving Nonce Persistence)
+### Registration Transaction Semantics & Nonce Failure Policy
 - **Nonce Binding & Ownership:** The registration nonce is stored in the `registration_nonces` table, bound explicitly to the requesting `public_key` column (`public_key` + `nonce`). An attacker cannot use a nonce generated for public key A to register public key B, nor can they replay a nonce across different keys.
-- **Persistence of Failed Attempts without Consuming Nonce:** 
-  - When `POST /api/v1/identities` is received, the backend opens a database transaction and locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
-  - It validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, returns `400 Bad Request`.
-  - Ed25519 signature verification is executed.
-  - **On Signature Verification Success**: 
-    - The nonce is marked `used = true`.
-    - Public-key uniqueness is checked. If unique, the identity is inserted and the transaction commits atomically.
-    - If the public key already exists (`UNIQUE` violation), the transaction rolls back entirely.
-  - **On Signature Verification Failure**:
-    - **Crucial Distinction**: The nonce is **not** consumed (`used` remains `false`), allowing the legitimate user to correct their signature or display name and re-submit using the same active nonce.
-    - However, to prevent brute-force attacks against the nonce or signature, the backend **commits a separate short transaction** (or updates the counter in the current transaction before rolling back verification) that increments `failed_attempts = failed_attempts + 1`. 
-    - *Technical Implementation Note*: To persist `failed_attempts` while preserving the nonce for subsequent valid attempts, the failure handler executes a discrete `UPDATE registration_nonces SET failed_attempts = failed_attempts + 1 WHERE nonce = $1` statement and commits it, or uses a nested savepoint. If `failed_attempts` reaches 3, a final update marks `used = true` (locking out the nonce).
-- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, the database unique constraint (`UNIQUE(public_key)`) ensures only one insert succeeds; the second transaction receives a unique violation and rolls back cleanly with `409 Conflict`.
+- **Deterministic Transaction & Failure Isolation Model:** When `POST /api/v1/identities` is received:
+  1. Opens a database transaction and locks the nonce row via `SELECT nonce, expires_at, used, failed_attempts FROM registration_nonces WHERE nonce = $1 AND public_key = $2 FOR UPDATE`.
+  2. Validates that `used = false`, `expires_at > NOW()`, and `failed_attempts < 3`. If invalid, rolls back and returns `400 Bad Request`.
+  3. Verifies the Ed25519 signature over the canonical binary payload.
+  4. **On Signature Verification Success**:
+     - Marks the nonce `used = true`.
+     - Checks public-key uniqueness (`UNIQUE` constraint on `identities.public_key`). If the public key already exists, rolls back the entire transaction and returns `409 Conflict`.
+     - Inserts the identity into `identities` and commits atomically.
+  5. **On Signature Verification Failure**:
+     - The nonce is **not** consumed (`used` remains `false`), ensuring a user's mistyped signature or display name does not permanently destroy their active registration nonce.
+     - To protect against brute-force probing of registration nonces while preserving the nonce for subsequent valid attempts, the backend **commits a discrete, separate transaction** that increments `failed_attempts = failed_attempts + 1` for that nonce. 
+     - If `failed_attempts` reaches 3, a final update marks the nonce `used = true` (locking out the nonce).
+- **Concurrency Behavior for Duplicate Public Keys:** If two concurrent registration requests arrive with the same public key and valid signatures for valid nonces, the database unique constraint (`UNIQUE(public_key)`) ensures only one insert succeeds; the second transaction receives a unique violation and rolls back cleanly with `409 Conflict`. Database errors (e.g. connection drops) cause full transaction rollback without state corruption.
 
 ---
 
@@ -230,15 +250,15 @@ Client-side key custody means the user's device is the sole custodian of their p
 ### Resolving the Storage & Backup Incompatibility
 - **Selected Architecture:** Extractable key material, immediately encrypted at rest in IndexedDB using AES-256-GCM (key derived via PBKDF2-HMAC-SHA256, 210,000 iterations, 16-byte random salt, 12-byte IV).
 - **Backup Format (Authenticated Metadata via Canonical AAD):** Users can export their identity as an encrypted JSON backup file. To protect backup metadata (preventing tampering with version, algorithm, KDF parameters, or public key), the backup structure is authenticated using **AES-GCM Additional Authenticated Data (AAD)**. 
-- **Canonical AAD Binary Serialization Format:**
-  The AAD byte array passed to AES-GCM is strictly serialized as:
-  1. `version`: `uint32` big-endian (4 bytes)
-  2. `algorithm`: UTF-8 bytes of `"aes-256-gcm"` (11 bytes)
-  3. `kdf`: UTF-8 string bytes of `"pbkdf2-hmac-sha256"` (18 bytes)
+- **Canonical AAD Binary Serialization Format (Version 1 Contract):**
+  The AAD byte array passed to AES-GCM encryption and decryption is strictly serialized in a fixed-layout, version-bound binary format. **These version 1 field lengths and identifiers are immutable and cannot be modified without introducing a new format version (e.g., version 2)**:
+  1. `version`: `uint32` big-endian (4 bytes, value `0x00000001`)
+  2. `algorithm`: UTF-8 string bytes of `"aes-256-gcm"` (fixed 11 bytes)
+  3. `kdf`: UTF-8 string bytes of `"pbkdf2-hmac-sha256"` (fixed 18 bytes)
   4. `iterations`: `uint32` big-endian (4 bytes, value `210000`)
-  5. `salt`: raw bytes (16 bytes)
-  6. `iv`: raw bytes (12 bytes)
-  7. `public_key`: raw bytes (32 bytes)
+  5. `salt`: raw bytes (fixed 16 bytes)
+  6. `iv`: raw bytes (fixed 12 bytes)
+  7. `public_key`: raw bytes (fixed 32 bytes)
   Total AAD length: $4 + 11 + 18 + 4 + 16 + 12 + 32 = 97$ bytes. Any metadata modification causes AES-GCM decryption to fail immediately with an authentication tag mismatch.
 
 ### PBKDF2 Benchmark Evidence & Methodology

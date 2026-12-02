@@ -54,7 +54,7 @@ This threat model analyzes the security architecture of Marten's identity and au
 | Ed25519 Private Key | Browser Memory (transient) / IndexedDB (encrypted) | **Critical** | Never transmitted; encrypted at rest with AES-256-GCM (PBKDF2-HMAC-SHA256, 210,000 iterations) |
 | Passphrase | Memory (transient during unlock) | **Critical** | Never stored anywhere |
 | Ed25519 Public Key | Browser + PostgreSQL `identities` table | **Public** | Intentionally public identifier |
-| Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed atomically via `SELECT ... FOR UPDATE` |
+| Registration Nonce | Browser memory + PostgreSQL `registration_nonces` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, tracks `failed_attempts` |
 | Registration Signature | Ephemeral during registration request | **Medium** | Verified against strict canonical binary payload (Unicode NFC normalized) |
 | Auth Challenge | Browser memory + PostgreSQL `challenges` table | **Low (Ephemeral)** | Single-use, 60s TTL, bound to public key, consumed conditionally via deterministic atomic transaction (`failed_attempts < 3`) |
 | Session Token (Raw) | Browser Cookie (`__Host-marten_session`, `HttpOnly`, `Secure`, `SameSite=Strict`) | **High** | Never stored on server; transmitted over `.onion` only |
@@ -81,8 +81,8 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Mitigations**:
   - Registration requires a single-use registration nonce issued via `POST /api/v1/identities/nonce` (60s TTL, bound specifically to the target public key).
   - The client normalizes display names (Unicode NFC) and signs a strict canonical binary payload: `domain || nonce || public_key || display_name`.
-  - The server atomically consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
-- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce. If signature verification fails, nonce consumption is rolled back (not permanently burned), while a separate bounded counter tracks `failed_attempts` to limit brute-force attacks.
+  - The server atomically checks and consumes the nonce via `SELECT ... FOR UPDATE` and verifies the Ed25519 signature before inserting the identity.
+- **Residual Risk**: Low. Nonces are bound to specific public keys, preventing an attacker from consuming another user's registration nonce. If signature verification fails, nonce consumption is rolled back (not permanently burned), while a separate bounded counter tracks `failed_attempts` (max 3 allowed) to limit brute-force attacks.
 
 ### 3.3 Replay Attacks & Challenge Verification Concurrency
 - **Description**: An attacker intercepts a valid signed challenge or attempts concurrent reuse.
@@ -130,7 +130,7 @@ This threat model analyzes the security architecture of Marten's identity and au
   - `SameSite=Strict` cookie attribute ensures cookies are never sent on cross-site requests.
   - Marten operates exclusively on Tor v3 Onion Services, isolating origin contexts.
   - As defense-in-depth, state-changing endpoints validate the `Origin` header.
-- **Residual Risk**: None under standard modern browser enforcement of `SameSite=Strict`.
+- **Residual Risk**: Low. While `SameSite=Strict` and `.onion` origin isolation provide robust defense, browser edge-cases or future proxy extensions could theoretically introduce cross-origin exposure; hence CSRF risk is bounded and mitigated rather than mathematically zero.
 
 ### 3.8 Brute Force, Enumeration & Denial of Service
 - **Description**: An attacker attempts to guess session tokens, enumerate registered identities via challenge requests, or exhaust server resources via challenge bombing.
@@ -159,7 +159,7 @@ This threat model analyzes the security architecture of Marten's identity and au
 - **Mitigations**:
   - Go's standard library `crypto/ed25519.Verify` utilizes constant-time comparison routines for signature verification.
   - Dummy verification paths mitigate timing leaks for unknown public keys.
-- **Residual Risk**: Low, though network jitter over Tor inherently introduces timing noise that masks application-layer micro-timing.
+- **Residual Risk**: Low. While constant-time primitives protect internal verification loops, application-layer branching and Tor network jitter mean micro-timing cannot be completely guaranteed against a highly privileged network adversary.
 
 ---
 
