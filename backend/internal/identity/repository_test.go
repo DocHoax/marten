@@ -23,6 +23,9 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 
 	pool, err := database.NewPool(ctx, dbURL)
 	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("CRITICAL: database connection failed in CI: %v", err)
+		}
 		t.Skipf("Skipping database test: postgres not available: %v", err)
 	}
 	return pool
@@ -38,7 +41,11 @@ func runMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
-	_ = m.Down() // reset
+
+	// Test migration down/up cycle
+	if err := m.Down(); err != nil && err != migrate.ErrNoChange {
+		t.Logf("migrate down note: %v", err)
+	}
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 		t.Fatalf("failed to migrate up: %v", err)
 	}
@@ -79,7 +86,7 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected error for short public key, got nil")
 	}
 
-	// 2. Registration Nonce lifecycle, length constraints, and failed attempts
+	// 2. Registration Nonce lifecycle, length constraints, and failed attempts / lockout
 	nonceBytes := make([]byte, 32)
 	copy(nonceBytes, "nonce1-32-bytes-exact-length!!!!!")
 	expiresAt := time.Now().Add(1 * time.Minute)
@@ -92,7 +99,7 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("unexpected initial nonce state: %+v", n)
 	}
 
-	// Test transaction locking and failed attempt updates
+	// Test transaction locking and failed attempt updates & exhaustion (failed_attempts >= 3)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("failed to begin tx: %v", err)
@@ -107,14 +114,37 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected to lock nonce %s", n.ID)
 	}
 
+	// Simulate 3 failed attempts (exhaustion/lockout)
 	if err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
-		t.Errorf("failed to increment nonce attempts: %v", err)
+		t.Errorf("failed to increment nonce attempts 1: %v", err)
+	}
+	if err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
+		t.Errorf("failed to increment nonce attempts 2: %v", err)
+	}
+	if err := repo.LockoutNonce(ctx, tx, n.ID); err != nil {
+		t.Errorf("failed to lockout nonce: %v", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("failed to commit tx: %v", err)
 	}
 
-	// 3. Authentication Challenges & Foreign Key Integrity
+	// Verify exhausted nonce cannot be locked anymore
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin tx2: %v", err)
+	}
+	defer tx2.Rollback(ctx)
+
+	lockedExhaustedNonce, err := repo.LockRegistrationNonce(ctx, tx2, pubKey1)
+	if err != nil {
+		t.Fatalf("unexpected error locking exhausted nonce: %v", err)
+	}
+	if lockedExhaustedNonce != nil {
+		t.Errorf("expected exhausted/locked nonce (failed_attempts >= 3 or used = true) NOT to be lockable")
+	}
+	tx2.Rollback(ctx)
+
+	// 3. Authentication Challenges & Foreign Key Integrity & Exhaustion
 	challengeBytes := make([]byte, 32)
 	copy(challengeBytes, "challenge-32-bytes-exact-length!")
 	chalExpires := time.Now().Add(1 * time.Minute)
@@ -126,6 +156,40 @@ func TestRepositoryIntegration(t *testing.T) {
 	if chal.IdentityID != ident.ID {
 		t.Errorf("expected challenge identity ID %s, got %s", ident.ID, chal.IdentityID)
 	}
+
+	tx3, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin tx3: %v", err)
+	}
+	defer tx3.Rollback(ctx)
+
+	lockedChal, err := repo.LockChallenge(ctx, tx3, chal.ID)
+	if err != nil {
+		t.Fatalf("failed to lock challenge: %v", err)
+	}
+	if lockedChal == nil {
+		t.Errorf("expected to lock challenge %s", chal.ID)
+	}
+	if err := repo.LockoutChallenge(ctx, tx3, chal.ID); err != nil {
+		t.Errorf("failed to lockout challenge: %v", err)
+	}
+	tx3.Commit(ctx)
+
+	// Verify exhausted challenge cannot be locked
+	tx4, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin tx4: %v", err)
+	}
+	defer tx4.Rollback(ctx)
+
+	lockedExhaustedChal, err := repo.LockChallenge(ctx, tx4, chal.ID)
+	if err != nil {
+		t.Fatalf("unexpected error locking exhausted challenge: %v", err)
+	}
+	if lockedExhaustedChal != nil {
+		t.Errorf("expected exhausted challenge not to be lockable")
+	}
+	tx4.Rollback(ctx)
 
 	// Challenge for non-existent identity must fail FK constraint
 	_, err = repo.CreateChallenge(ctx, "00000000-0000-0000-0000-000000000000", challengeBytes, chalExpires)

@@ -11,8 +11,6 @@ CREATE TABLE IF NOT EXISTS identities (
     CONSTRAINT chk_public_key_length CHECK (octet_length(public_key) = 32)
 );
 
-CREATE INDEX idx_identities_public_key ON identities(public_key);
-
 -- 2. registration_nonces table
 CREATE TABLE IF NOT EXISTS registration_nonces (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -28,7 +26,7 @@ CREATE TABLE IF NOT EXISTS registration_nonces (
 );
 
 CREATE INDEX idx_registration_nonces_pubkey ON registration_nonces(public_key);
-CREATE INDEX idx_registration_nonces_expires ON registration_nonces(expires_at) WHERE used = FALSE;
+CREATE INDEX idx_registration_nonces_expires ON registration_nonces(expires_at) WHERE used = FALSE AND failed_attempts < 3;
 
 -- 3. challenges table
 CREATE TABLE IF NOT EXISTS challenges (
@@ -44,7 +42,7 @@ CREATE TABLE IF NOT EXISTS challenges (
 );
 
 CREATE INDEX idx_challenges_identity ON challenges(identity_id);
-CREATE INDEX idx_challenges_expires ON challenges(expires_at) WHERE used = FALSE;
+CREATE INDEX idx_challenges_expires ON challenges(expires_at) WHERE used = FALSE AND failed_attempts < 3;
 
 -- 4. sessions table
 CREATE TABLE IF NOT EXISTS sessions (
@@ -58,5 +56,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX idx_sessions_identity ON sessions(identity_id);
-CREATE INDEX idx_sessions_token_hash ON sessions(token_hash);
 CREATE INDEX idx_sessions_expires ON sessions(expires_at);

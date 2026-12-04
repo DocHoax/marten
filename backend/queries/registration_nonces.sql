@@ -6,14 +6,14 @@ RETURNING id, public_key, nonce, expires_at, used, failed_attempts, created_at;
 -- name: GetActiveRegistrationNonce :one
 SELECT id, public_key, nonce, expires_at, used, failed_attempts, created_at
 FROM registration_nonces
-WHERE public_key = $1 AND used = FALSE AND expires_at > CURRENT_TIMESTAMP
+WHERE public_key = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 ORDER BY created_at DESC
 LIMIT 1;
 
 -- name: LockRegistrationNonce :one
 SELECT id, public_key, nonce, expires_at, used, failed_attempts, created_at
 FROM registration_nonces
-WHERE public_key = $1 AND used = FALSE AND expires_at > CURRENT_TIMESTAMP
+WHERE public_key = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 ORDER BY created_at DESC
 LIMIT 1
 FOR UPDATE;
@@ -35,4 +35,4 @@ WHERE id = $1;
 
 -- name: CleanExpiredRegistrationNonces :exec
 DELETE FROM registration_nonces
-WHERE expires_at <= CURRENT_TIMESTAMP OR used = TRUE;
+WHERE expires_at <= CURRENT_TIMESTAMP OR used = TRUE OR failed_attempts >= 3;

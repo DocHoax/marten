@@ -11,7 +11,7 @@ WHERE id = $1;
 -- name: LockChallenge :one
 SELECT id, identity_id, challenge_bytes, expires_at, used, failed_attempts, created_at
 FROM challenges
-WHERE id = $1 AND used = FALSE AND expires_at > CURRENT_TIMESTAMP
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 FOR UPDATE;
 
 -- name: MarkChallengeUsed :exec
@@ -31,4 +31,4 @@ WHERE id = $1;
 
 -- name: CleanExpiredChallenges :exec
 DELETE FROM challenges
-WHERE expires_at <= CURRENT_TIMESTAMP OR used = TRUE;
+WHERE expires_at <= CURRENT_TIMESTAMP OR used = TRUE OR failed_attempts >= 3;
