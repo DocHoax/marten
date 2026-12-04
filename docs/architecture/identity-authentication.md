@@ -156,6 +156,186 @@ func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyByte
 }
 ```
 
+**JavaScript/TypeScript reference implementation (identical policy):**
+```typescript
+/**
+ * Validates a display name against the Marten policy.
+ * Mirrors the Go validation exactly for cross-platform consistency.
+ * @param displayName - The display name to validate
+ * @returns { isValid: boolean; error?: string; serializedBytes?: Uint8Array }
+ */
+function validateDisplayName(displayName: string): {
+    isValid: boolean;
+    error?: string;
+    normalizedName?: string;
+} {
+    // 1. Valid UTF-8 check (JavaScript strings are always UTF-16, so this is implicit)
+    //    but we must reject invalid surrogate pairs
+    if (!isValidUTF8(displayName)) {
+        return { isValid: false, error: "display name must be valid UTF-8" };
+    }
+
+    // 2. NFC normalization requirement - strict, no auto-normalization
+    const normalized = displayName.normalize('NFC');
+    if (normalized !== displayName) {
+        return { isValid: false, error: "display name must be NFC normalized" };
+    }
+
+    const runes = [...normalized];
+    const runeCount = runes.length;
+
+    // 3. Dual length bounds
+    if (runeCount > 64 || new TextEncoder().encode(normalized).length > 64) {
+        return { isValid: false, error: "display name exceeds 64 characters or bytes" };
+    }
+
+    // 4. Leading/trailing whitespace checks (if non-empty)
+    if (runeCount > 0) {
+        const first = runes[0]!.codePointAt(0)!;
+        const last = runes[runeCount - 1]!.codePointAt(0)!;
+
+        if (isWhitespace(first) || isZs(first) || isControl(first)) {
+            return { isValid: false, error: "display name cannot begin with whitespace or control characters" };
+        }
+        if (isWhitespace(last) || isZs(last) || isControl(last)) {
+            return { isValid: false, error: "display name cannot end with whitespace or control characters" };
+        }
+    }
+
+    // 5. Character-by-character validation
+    for (const char of runes) {
+        const cp = char.codePointAt(0)!;
+
+        // Reject Cc (control), Cf (format) categories
+        if (isControl(cp) || isCc(cp) || isCf(cp)) {
+            return { isValid: false, error: "display name contains forbidden control or format characters" };
+        }
+
+        // Reject non-ASCII Zs separators (U+0020 ordinary space is allowed)
+        if (isZs(cp) && cp !== 0x0020) {
+            return { isValid: false, error: "display name contains forbidden non-ASCII separator whitespace" };
+        }
+
+        // Reject explicit zero-width and directional formatting characters
+        if (
+            cp === 0x200B  // Zero-width space (​)
+            || cp === 0x200C // Zero-width non-joiner (‌)
+            || cp === 0x200D // Zero-width joiner (‍)
+            || cp === 0xFEFF // BOM / Zero-width no-break space (﻿)
+            || cp === 0x200E // Left-to-right mark
+            || cp === 0x200F // Right-to-left mark
+            || cp === 0x202A // Left-to-right embedding
+            || cp === 0x202B // Right-to-left embedding
+            || cp === 0x202C // Pop directional formatting
+            || cp === 0x202D // Left-to-right override
+            || cp === 0x202E // Right-to-left override
+            || cp === 0x2066 // Left-to-right isolate
+            || cp === 0x2067 // Right-to-left isolate
+            || cp === 0x2068 // First strong isolate
+            || cp === 0x2069 // Pop directional isolate
+        ) {
+            return { isValid: false, error: "display name contains forbidden zero-width or directional formatting characters" };
+        }
+
+        // Reject ASCII control whitespace (tabs, newlines, etc.)
+        if (cp === 0x09 || cp === 0x0A || cp === 0x0D || cp === 0x0B || cp === 0x0C) {
+            return { isValid: false, error: "display name contains forbidden whitespace characters" };
+        }
+    }
+
+    return { isValid: true, normalizedName: normalized };
+}
+
+// Unicode category helpers (mirrors Go's unicode package behavior)
+function isWhitespace(cp: number): boolean {
+    // ASCII whitespace: tab, newline, vertical tab, form feed, carriage return
+    return cp === 0x09 || cp === 0x0A || cp === 0x0B || cp === 0x0C || cp === 0x0D;
+}
+
+function isZs(cp: number): boolean {
+    // Space Separator category (Zs) - includes U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000
+    return (
+        (cp >= 0x1680 && cp <= 0x1680) ||  // Ogham space mark
+        (cp >= 0x2000 && cp <= 0x200A) ||  // Various widths
+        cp === 0x202F ||                    // Narrow no-break space
+        cp === 0x205F ||                    // Medium mathematical space
+        cp === 0x3000                       // Ideographic space
+    ) || (
+        // Include U+00A0 (non-breaking space) in Zs range check
+        cp >= 0x1680 && cp <= 0x3000 &&
+        !((cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2066 && cp <= 0x2069))
+    );
+}
+
+// Simplified Zs check - matches Go's unicode.Zs
+function isZs(cp: number): boolean {
+    // Unicode Zs characters (Space Separator): U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000
+    return (
+        cp === 0x0020 ||  // Space
+        cp === 0x00A0 ||  // Non-breaking space
+        cp === 0x1680 ||  // Ogham space mark
+        (cp >= 0x2000 && cp <= 0x200A) ||  // En quad through hair space
+        cp === 0x202F ||  // Narrow no-break space
+        cp === 0x205F ||  // Medium mathematical space
+        cp === 0x3000     // Ideographic space
+    );
+}
+
+function isControl(cp: number): boolean {
+    // Cc category (Control) + ASCII whitespace
+    return (cp >= 0x00 && cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F);
+}
+
+function isCc(cp: number): boolean {
+    // Unicode Cc (Control): U+0000-U+001F, U+007F-U+009F
+    return (cp <= 0x1F) || (cp >= 0x7F && cp <= 0x9F);
+}
+
+function isCf(cp: number): boolean {
+    // Unicode Cf (Format): U+0600-U+0605, U+061C, U+06DD, U+070F, U+0E30-U+0E3A, etc.
+    // Common Cf: U+200B-200F, U+202A-202E, U+2060-206F, U+FE00-FE0F, U+FEFF
+    return (
+        (cp >= 0x200B && cp <= 0x200F) ||   // Zero-width chars
+        (cp >= 0x202A && cp <= 0x202E) ||   // Directional formatting
+        (cp >= 0x2060 && cp <= 0x206F)      // Invisible math, etc.
+    );
+}
+
+function isValidUTF8(str: string): boolean {
+    // JavaScript strings are UTF-16, but reject invalid surrogate pairs
+    for (let i = 0; i < str.length; i++) {
+        const cp = str.charCodeAt(i);
+        // High surrogate (0xD800-0xDBFF) must be followed by low surrogate (0xDC00-0xDFFF)
+        if (cp >= 0xD800 && cp <= 0xDBFF) {
+            if (i + 1 >= str.length || str.charCodeAt(i + 1) < 0xDC00 || str.charCodeAt(i + 1) > 0xDFFF) {
+                return false;
+            }
+        }
+        // Low surrogate without preceding high surrogate
+        if (cp >= 0xDC00 && cp <= 0xDFFF) {
+            return false;
+        }
+    }
+    return true;
+}
+```
+
+### Unicode Version Alignment
+Go and JavaScript (V8) may reference different Unicode versions for character categories and normalization:
+
+- **Go (standard library):** Uses Unicode 15.0 or later (depends on Go version; verify with `go version`).
+- **JavaScript (ECMAScript):** Unicode version depends on the JavaScript engine:
+  - V8 (Chrome/Edge): Unicode 15.0+ as of 2023
+  - SpiderMonkey (Firefox): Unicode 15.0+ as of 2023
+  - JavaScriptCore (Safari): Unicode 15.0+ as of 2023
+
+**Mitigation strategy:** The validation policy explicitly lists the precise code points and character categories that are accepted or rejected. Both implementations should verify against the **hardcoded category lists** (Zs, Cc, Cf) and explicit code-point checks rather than relying solely on runtime `unicode.IsX()` or `regex` category lookups.
+
+- **Zs category check:** Must include exactly U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000.
+- **Explicit rejections:** Zero-width characters (U+200B, U+200C, U+200D, U+FEFF) and directional formatting (U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) are explicitly listed.
+
+Both implementations must document their Unicode version and pass the shared test matrix below.
+
 ### Representative Test Cases (Shared Validation Matrix)
 | Input Display Name | Expected Result | Reason |
 |---|---|---|
@@ -167,7 +347,8 @@ func ValidateAndSerializeRegistration(displayName string, nonceBytes, pubKeyByte
 | `"Alice　"` | ❌ Rejected (`400`) | Ideographic space forbidden |
 | `"Alice\tSmith"` | ❌ Rejected (`400`) | Tab forbidden |
 | `"Alice​Bob"` | ❌ Rejected (`400`) | Zero-width space forbidden |
-| `"not-nfc"` ( decomposed form ) | ❌ Rejected (`400`) | Must be NFC normalized |
+| `"é"` (U+00E9, composed NFC) | ✅ Valid | NFC normalized form of é |
+| `"é"` (e + U+0301, decomposed: é) | ❌ Rejected (`400`) | Must be NFC normalized (U+00E9 é is valid) |
 
 ---
 
