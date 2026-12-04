@@ -1,7 +1,12 @@
 // Marten Validation Conformance Tests
 // Tests the JavaScript/TypeScript reference implementation
 
-// Unicode category helpers (copied from identity-authentication.md)
+const fs = require("fs");
+
+// Unicode category helpers (mirror Go's unicode package behavior)
+// All helpers use explicit hardcoded Unicode 15.0 code-point ranges so that
+// category outcomes are identical between JavaScript and Go regardless of
+// runtime Unicode version.
 function isWhitespace(cp) {
     // Unicode 15.0 IsSpace category - exactly matches Go's unicode.IsSpace
     // Includes U+0020 (SPACE), ASCII whitespace (U+0009-U+000D), and Unicode whitespace
@@ -16,6 +21,7 @@ function isWhitespace(cp) {
 }
 
 function isZs(cp) {
+    // Unicode Zs characters (Space Separator): U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000
     return (
         cp === 0x0020 || cp === 0x00A0 || cp === 0x1680 ||
         (cp >= 0x2000 && cp <= 0x200A) ||
@@ -33,7 +39,7 @@ function isCc(cp) {
 
 function isCf(cp) {
     // Unicode 15.0 Cf (Format) category - exactly matches Go's unicode.Cf
-    // Source: Go src/unicode/tables.go (Go 1.21+, Unicode 14.0+ Cf ranges)
+    // Source: Go src/unicode/tables.go (Unicode 14.0+ Cf ranges)
     return (
         cp === 0x00AD ||        // Soft Hyphen
         // Arabic formatting (Unicode 14.0+ adds U+0890-U+0891)
@@ -145,61 +151,47 @@ function validateDisplayName(displayName) {
     return { isValid: true, normalizedName: normalized };
 }
 
-// Test vectors
-const testVectors = [
-    { name: "empty", input: "", expected: true },
-    { name: "ascii", input: "Alice", expected: true },
-    { name: "internal_space", input: "Alice Smith", expected: true },
-    { name: "leading_whitespace", input: " Alice ", expected: false },
-    { name: "trailing_whitespace", input: "Alice ", expected: false },
-    { name: "nbsp_internal", input: "Alice Smith", expected: false },
-    { name: "ideographic_space", input: "Alice　", expected: false },
-    { name: "tab", input: "Alice\tSmith", expected: false },
-    { name: "lf_newline", input: "Alice\nSmith", expected: false },
-    { name: "zwsp", input: "Alice​bob", expected: false },
-    { name: "lone_low_surrogate", input: "Alice\uDC00", expected: false },
-    { name: "high_surrogate_alone", input: "\uD800", expected: false },
-    { name: "low_surrogate_alone", input: "\uDC00", expected: false },
-    { name: "valid_pair", input: "😀", expected: true }, // 😀
-    { name: "supplementary_plane", input: "𝐀", expected: true }, // 𝐀
-    { name: "max_code_points", input: "A".repeat(64), expected: true },
-    { name: "over_max_code_points", input: "A".repeat(65), expected: false },
-    { name: "max_bytes", input: "A".repeat(64), expected: true },
-    { name: "over_max_bytes", input: "A".repeat(65), expected: false },
-    { name: "composed_nfc", input: "é", expected: true },
-    { name: "decomposed_no_nfc", input: "é", expected: false },
-    { name: "control_u0009", input: "\tAlice", expected: false },
-    { name: "control_cf", input: "​Alice", expected: false },
-    { name: "zero_width_zb", input: "‌Alice", expected: false },
-    { name: "directional_fm", input: "‍Alice", expected: false },
-    { name: "bom", input: "﻿Alice", expected: false },
-    { name: "cjk_ideographs", input: "日本語", expected: true },
-    { name: "leading_nel", input: "\u0085Alice", expected: false },
-    { name: "trailing_nel", input: "Alice\u0085", expected: false },
-    { name: "leading_ls", input: " Alice", expected: false },
-    { name: "trailing_ls", input: "Alice ", expected: false },
-    { name: "leading_ps", input: " Alice", expected: false },
-    { name: "trailing_ps", input: "Alice ", expected: false },
-    { name: "internal_tab", input: "A\u0009B", expected: false },
-    { name: "internal_newline", input: "A\u000A B", expected: false },
-    { name: "cf_u206a", input: "A\u206AB", expected: false },
-    { name: "cf_u206b", input: "A\u206BB", expected: false },
-    { name: "cf_u206c", input: "A\u206CB", expected: false },
-    { name: "cf_u206d", input: "A\u206DB", expected: false },
-    { name: "cf_u206e", input: "A\u206EB", expected: false },
-    { name: "cf_u206f", input: "A\u206FB", expected: false },
-    { name: "leading_nbsp", input: " Alice", expected: false },
-    { name: "trailing_nbsp", input: "Alice ", expected: false },
-    { name: "leading_ogham", input: " Alice", expected: false },
-    { name: "trailing_ogham", input: "Alice ", expected: false },
-    { name: "leading_enquad", input: " Alice", expected: false },
-    { name: "trailing_hair", input: "Alice ", expected: false },
-    { name: "leading_nnsp", input: " Alice", expected: false },
-    { name: "trailing_nnsp", input: "Alice ", expected: false },
-    { name: "leading_mmath", input: " Alice", expected: false },
-    { name: "trailing_mmath", input: "Alice ", expected: false },
-    { name: "leading_ideographic", input: "　Alice", expected: false },
-    { name: "trailing_ideographic", input: "Alice　", expected: false },
+// ---------------------------------------------------------------------------
+// Load shared test vectors consumed by both Go and JavaScript implementations
+// ---------------------------------------------------------------------------
+
+function loadSharedTestVectors() {
+    const path = require("path").resolve(__dirname, "test", "validation-vectors.json");
+    let raw;
+    try {
+        raw = fs.readFileSync(path, "utf8");
+    } catch (err) {
+        console.error(`❌ FATAL: shared test vector file not found: ${path}`);
+        process.exit(2);
+    }
+    let vectors;
+    try {
+        vectors = JSON.parse(raw);
+    } catch (err) {
+        console.error(`❌ FATAL: shared test vector file is malformed JSON: ${path}`);
+        console.error(`   ${err.message}`);
+        process.exit(2);
+    }
+    if (!Array.isArray(vectors)) {
+        console.error(`❌ FATAL: shared test vector file does not contain a JSON array: ${path}`);
+        process.exit(2);
+    }
+    return vectors;
+}
+
+const sharedVectors = loadSharedTestVectors();
+
+// JavaScript-specific surrogate tests.
+// JSON/UTF-8 cannot represent lone UTF-16 surrogate code points (\uD800, \uDC00)
+// as standalone string values, so these are tested separately from the shared
+// JSON vectors.
+const surrogateVectors = [
+    { name: "lone_high_surrogate", input: "\uD800", expected: false },
+    { name: "lone_low_surrogate", input: "\uDC00", expected: false },
+    { name: "high_surrogate_at_end", input: "A\uD800", expected: false },
+    { name: "low_surrogate_at_start", input: "\uDC00A", expected: false },
+    { name: "valid_surrogate_pair", input: "😀", expected: true }, // 😀
+    { name: "supplementary_plane_pair", input: "𝐀", expected: true }, // 𝐀
 ];
 
 function runTests() {
@@ -208,7 +200,29 @@ function runTests() {
 
     console.log("Running validation conformance tests...\n");
 
-    for (const vector of testVectors) {
+    // Shared JSON vectors (consumed identically by Go and JavaScript)
+    console.log(`Shared JSON vectors: ${sharedVectors.length}\n`);
+    for (const vector of sharedVectors) {
+        const result = validateDisplayName(vector.input);
+        const actual = result.isValid;
+        const match = actual === vector.expected;
+
+        if (match) {
+            passed++;
+            console.log(`✅ PASS: ${vector.name}`);
+        } else {
+            failed++;
+            console.log(`❌ FAIL: ${vector.name}`);
+            console.log(`   Input: "${vector.input}" (length: ${vector.input.length}, codepoints: ${[...vector.input].length})`);
+            console.log(`   Expected: ${vector.expected ? 'valid' : 'invalid'}`);
+            console.log(`   Actual: ${actual ? 'valid' : 'invalid'}`);
+            if (result.error) console.log(`   Error: ${result.error}`);
+        }
+    }
+
+    // JavaScript-specific surrogate-pair tests
+    console.log(`\nJavaScript surrogate-pair vectors: ${surrogateVectors.length}\n`);
+    for (const vector of surrogateVectors) {
         const result = validateDisplayName(vector.input);
         const actual = result.isValid;
         const match = actual === vector.expected;
@@ -227,6 +241,8 @@ function runTests() {
     }
 
     console.log(`\n--- Results: ${passed} passed, ${failed} failed ---`);
+    console.log(`   Shared JSON vectors: ${sharedVectors.length}`);
+    console.log(`   JS surrogate vectors: ${surrogateVectors.length}`);
     return failed === 0;
 }
 

@@ -371,11 +371,12 @@ function isValidUTF8(str: string): boolean {
 **Defensible Compatibility Policy:** NFC normalization outcomes may differ by at most the characters whose canonical combining behavior changed between Unicode versions. Applications targeting environments where both implementations use Unicode 15.0 data (Go with `golang.org/x/text v0.15.0`, modern browsers implementing Unicode 15.0 NFC) are covered. Older environments must either pin `golang.org/x/text v0.15.0` or bundle their own Unicode 15.0-compatible normalizer (e.g., via a WASM ICU polyfill) to guarantee identical behavior. **Guaranteed identical behavior cannot be claimed without matching NFC data versions.**
 
 **Implementation Rules:**
-1. **Zs category:** Explicit list of 8 code points: `U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000`
-2. **Cc category:** Explicit ranges `U+0000-U+001F` and `U+007F-U+009F`
-3. **Cf category:** Explicit list covering all Unicode 15.0 Cf code points per Go `unicode.Cf` (see `isCf()` implementation)
-4. **Whitespace for leading/trailing checks:** Same list as Go's `unicode.IsSpace` (see `isWhitespace()` implementation)
-5. **Normalization:** Both implementations require NFC normalization; client-side NFC is enforced via `displayName.normalize('NFC')`, server-side via `golang.org/x/text/unicode/norm` NFC check
+1. **Zs category:** Explicit list of 8 code points: `U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000` — implemented as hardcoded helpers in both Go (`isZs`) and JavaScript (`isZs`).
+2. **Cc category:** Explicit ranges `U+0000-U+001F` and `U+007F-U+009F` — implemented as hardcoded helpers in both Go (`isCc`) and JavaScript (`isCc`).
+3. **Cf category:** Explicit list covering all Unicode 15.0 Cf code points per Go `unicode.Cf` — implemented as hardcoded helpers in both Go (`isCf`) and JavaScript (`isCf`).
+4. **Whitespace for leading/trailing checks:** Same list as Go's `unicode.IsSpace` — implemented as hardcoded helpers in both Go (`isWhitespace`) and JavaScript (`isWhitespace`).
+5. **Normalization:** Both implementations require NFC normalization; client-side NFC is enforced via `displayName.normalize('NFC')`, server-side via `golang.org/x/text/unicode/norm` NFC check.
+6. **Category determinism:** Neither implementation calls runtime `unicode.Is*`, `\p{}`, or engine-native category lookups. All category decisions use identical hardcoded Unicode 15.0 code-point ranges.
 
 ### Representative Test Cases (Shared Validation Matrix)
 | # | Input Display Name | Code Points | Expected Result | Reason |
@@ -433,11 +434,11 @@ The following shared test vectors are consumed by both Go and TypeScript impleme
 
 ### Test Runner Commands
 ```bash
-# Go conformance tests
-cd docs && go test -v -run ValidationVector   # from project root
+# Go conformance tests (from project root)
+cd docs && go test -v ./...
 
-# JavaScript conformance tests
-cd docs && npm test -- --testPathPattern=validation-vectors.js  # or equivalent
+# JavaScript conformance tests (from project root)
+node test_validation.js
 ```
 
 ### Shared Test Vectors (JSON)
