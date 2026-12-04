@@ -26,6 +26,120 @@ func loadTestVectors() []testVector {
 	return vectors
 }
 
+// ---------------------------------------------------------------------------
+// Independent expected category tables.
+//
+// These tables define the project's explicit Unicode 15.0 category policy.
+// They are written as standalone range data, NOT derived from calling the
+// production helper functions (isWhitespace, isZs, isControl, isCc, isCf).
+// This makes them independent of the implementation under test.
+//
+// Source of ranges: Unicode 15.0 DerivedGeneralCategory.txt, as reflected in
+// Go src/unicode/tables.go (Unicode 14.0+ Cf ranges). The ranges below are the
+// exact code points the project policy accepts as members of each category.
+//
+// NOTE: This is the project's explicit policy statement. It is not generated
+// from the Unicode consortium's official data files directly. Maintaining a
+// fully independent Unicode 15.0 dataset from the UCD is outside the scope of
+// this reference-validation task; the tables below encode the same ranges that
+// both the Go and JavaScript reference implementations hardcode.
+// ---------------------------------------------------------------------------
+
+// categoryRange is an inclusive [lo, hi] code-point range.
+type categoryRange struct {
+	lo, hi rune
+}
+
+// inRanges reports whether cp falls within any of the given ranges.
+func inRanges(cp rune, ranges []categoryRange) bool {
+	for _, r := range ranges {
+		if cp >= r.lo && cp <= r.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// expectedWhitespaceRanges is the Unicode 15.0 IsSpace category, explicitly
+// enumerated. Must match both Go isWhitespace() and JavaScript isWhitespace().
+var expectedWhitespaceRanges = []categoryRange{
+	{0x0009, 0x000D}, // tab, LF, VT, FF, CR
+	{0x0020, 0x0020}, // Space
+	{0x0085, 0x0085}, // Next Line (NEL)
+	{0x00A0, 0x00A0}, // No-Break Space
+	{0x1680, 0x1680}, // Ogham Space Mark
+	{0x2000, 0x200A}, // En Quad through Hair Space
+	{0x2028, 0x2029}, // Line Separator, Paragraph Separator
+	{0x202F, 0x202F}, // Narrow No-Break Space
+	{0x205F, 0x205F}, // Medium Mathematical Space
+	{0x3000, 0x3000}, // Ideographic Space
+}
+
+// expectedZsRanges is the Unicode 15.0 Zs (Space Separator) category, explicitly
+// enumerated. Must match both Go isZs() and JavaScript isZs().
+var expectedZsRanges = []categoryRange{
+	{0x0020, 0x0020}, // Space
+	{0x00A0, 0x00A0}, // No-Break Space
+	{0x1680, 0x1680}, // Ogham Space Mark
+	{0x2000, 0x200A}, // En Quad through Hair Space
+	{0x202F, 0x202F}, // Narrow No-Break Space
+	{0x205F, 0x205F}, // Medium Mathematical Space
+	{0x3000, 0x3000}, // Ideographic Space
+}
+
+// expectedCcRanges is the Unicode 15.0 Cc (Control) category, explicitly
+// enumerated. Must match both Go isCc() and JavaScript isCc().
+var expectedCcRanges = []categoryRange{
+	{0x0000, 0x001F},
+	{0x007F, 0x009F},
+}
+
+// expectedCfRanges is the Unicode 15.0 Cf (Format) category, explicitly
+// enumerated. Must match both Go isCf() and JavaScript isCf().
+var expectedCfRanges = []categoryRange{
+	{0x00AD, 0x00AD},   // Soft Hyphen
+	{0x0600, 0x0605},   // Arabic formatting
+	{0x061C, 0x061C},   // Arabic Letter Mark
+	{0x06DD, 0x06DD},   // Arabic End of Ayah
+	{0x070F, 0x070F},   // Syriac Abbreviation Mark
+	{0x0890, 0x0891},   // Arabic Pound/Piastre Mark Above (Unicode 14.0+)
+	{0x08E2, 0x08E2},   // Arabic Disputed End of Ayah
+	{0x180E, 0x180E},   // Mongolian Vowel Separator
+	{0x110BD, 0x110BD}, // Kaithi Number Sign
+	{0x110CD, 0x110CD}, // Kaithi Number Sign Above
+	{0x200B, 0x200F},   // Zero-width chars + Bidi marks
+	{0x202A, 0x202E},   // Directional formatting
+	{0x2060, 0x2064},   // Word joiner, invisible math
+	{0x2066, 0x2069},   // LRI, RLI, FSI, PDI
+	{0x206A, 0x206F},   // Deprecated format characters
+	{0xFEFF, 0xFEFF},   // BOM
+	{0xFFF9, 0xFFFB},   // Interlinear annotation anchors
+	{0x13430, 0x1343F}, // Egyptian hieroglyphs (Unicode 14.0+)
+	{0x1BCA0, 0x1BCA3}, // Shorthand format controls
+	{0x1D173, 0x1D17A}, // Musical symbol controls
+	{0xE0001, 0xE0001}, // Variation selector
+	{0xE0020, 0xE007F}, // Tags
+}
+
+// countRanges returns the total number of individual code points covered by
+// the given ranges (excluding surrogates).
+func countRanges(ranges []categoryRange) int {
+	total := 0
+	for _, r := range ranges {
+		for cp := r.lo; cp <= r.hi; cp++ {
+			if cp >= 0xD800 && cp <= 0xDFFF {
+				continue
+			}
+			total++
+		}
+	}
+	return total
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
 func TestValidationVectors(t *testing.T) {
 	vectors := loadTestVectors()
 	t.Logf("Running %d shared test vectors", len(vectors))
@@ -65,103 +179,182 @@ func TestU13440IsNotCf(t *testing.T) {
 	}
 }
 
-func TestCfParityAcrossAllCodePoints(t *testing.T) {
-	// Verify our hardcoded Cf policy is internally consistent across all
-	// code points. This validates the deterministic Cf implementation itself
-	// rather than treating Go's runtime unicode.Cf tables as the source of truth.
+func TestCfExhaustive(t *testing.T) {
+	// Exhaustive check: every non-surrogate code point is classified Cf or
+	// not-Cf by isCf(), compared against the independent expectedCfRanges table.
+	// This is NOT tautological — expectedCfRanges is written as standalone data,
+	// not derived from isCf().
+	total := 0
+	mismatches := 0
+	cfCount := 0
 	for cp := rune(0); cp <= 0x10FFFF; cp++ {
 		if cp >= 0xD800 && cp <= 0xDFFF {
 			continue
 		}
-		// Verify the function is deterministic: calling it twice gives the same result
-		if isCf(cp) != isCf(cp) {
-			t.Errorf("U+%04X: isCf() is non-deterministic", cp)
+		total++
+		expected := inRanges(cp, expectedCfRanges)
+		actual := isCf(cp)
+		if expected {
+			cfCount++
+		}
+		if expected != actual {
+			mismatches++
+			if mismatches <= 10 {
+				t.Errorf("U+%04X: Cf expected=%v actual=%v", cp, expected, actual)
+			}
 		}
 	}
-	// Spot-check known Cf code points against the JavaScript policy
-	knownCf := []rune{
-		0x00AD, 0x0600, 0x061C, 0x06DD, 0x070F, 0x0890, 0x0891, 0x08E2,
-		0x180E, 0x110BD, 0x110CD, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F,
-		0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2060, 0x2061, 0x2062,
-		0x2063, 0x2064, 0x2066, 0x2067, 0x2068, 0x2069,
-		0x206A, 0x206B, 0x206C, 0x206D, 0x206E, 0x206F,
-		0xFEFF, 0xFFF9, 0xFFFA, 0xFFFB,
-		0x13430, 0x1343F, 0x1BCA0, 0x1BCA3,
-		0x1D173, 0x1D17A, 0xE0001, 0xE0020, 0xE007F,
-	}
-	for _, cp := range knownCf {
-		if !isCf(cp) {
-			t.Errorf("U+%04X: expected Cf but policy says not Cf", cp)
-		}
-	}
-	// Spot-check known non-Cf code points
-	knownNonCf := []rune{
-		0x0020, 0x0041, 0x00E9, 0x2028, 0x2029, 0x3000,
-		0xFE00, 0xFE0F, 0xE0000, 0xE0002, 0xE0003, 0xE0100, 0xE01EF,
-		0x13440,
-	}
-	for _, cp := range knownNonCf {
-		if isCf(cp) {
-			t.Errorf("U+%04X: expected not Cf but policy says Cf", cp)
-		}
+	t.Logf("Cf exhaustive: checked %d code points, %d are Cf, %d mismatches",
+		total, cfCount, mismatches)
+	if mismatches > 0 {
+		t.Errorf("Cf exhaustive: %d mismatches between isCf() and expectedCfRanges", mismatches)
 	}
 }
 
-func TestWhitespaceParity(t *testing.T) {
-	// Explicit Unicode 15.0 IsSpace list - must match JavaScript isWhitespace()
-	expectedWhitespace := map[rune]bool{
-		0x0020: true, 0x0009: true, 0x000A: true, 0x000B: true, 0x000C: true, 0x000D: true,
-		0x0085: true, 0x00A0: true, 0x1680: true,
-		0x2000: true, 0x2001: true, 0x2002: true, 0x2003: true, 0x2004: true,
-		0x2005: true, 0x2006: true, 0x2007: true, 0x2008: true, 0x2009: true,
-		0x200A: true, 0x2028: true, 0x2029: true, 0x202F: true, 0x205F: true, 0x3000: true,
-		0x0041: false, 0x00E9: false, 0x200B: false, 0xFEFF: false,
-	}
-	for cp, expected := range expectedWhitespace {
-		if isWhitespace(cp) != expected {
-			t.Errorf("U+%04X: isWhitespace() = %v, want %v", cp, isWhitespace(cp), expected)
+func TestWhitespaceExhaustive(t *testing.T) {
+	// Exhaustive check: every non-surrogate code point is classified whitespace
+	// or not-whitespace by isWhitespace(), compared against the independent
+	// expectedWhitespaceRanges table.
+	total := 0
+	mismatches := 0
+	wsCount := 0
+	for cp := rune(0); cp <= 0x10FFFF; cp++ {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
 		}
+		total++
+		expected := inRanges(cp, expectedWhitespaceRanges)
+		actual := isWhitespace(cp)
+		if expected {
+			wsCount++
+		}
+		if expected != actual {
+			mismatches++
+			if mismatches <= 10 {
+				t.Errorf("U+%04X: whitespace expected=%v actual=%v", cp, expected, actual)
+			}
+		}
+	}
+	t.Logf("Whitespace exhaustive: checked %d code points, %d are whitespace, %d mismatches",
+		total, wsCount, mismatches)
+	if mismatches > 0 {
+		t.Errorf("Whitespace exhaustive: %d mismatches between isWhitespace() and expectedWhitespaceRanges", mismatches)
 	}
 }
 
-func TestZsParity(t *testing.T) {
-	// Explicit Unicode 15.0 Zs list - must match JavaScript isZs()
-	expectedZs := map[rune]bool{
-		0x0020: true, 0x00A0: true, 0x1680: true,
-		0x2000: true, 0x2001: true, 0x2002: true, 0x2003: true, 0x2004: true,
-		0x2005: true, 0x2006: true, 0x2007: true, 0x2008: true, 0x2009: true,
-		0x200A: true, 0x202F: true, 0x205F: true, 0x3000: true,
-		0x0041: false, 0x00E9: false, 0x0009: false, 0x2028: false, 0x2029: false,
-	}
-	for cp, expected := range expectedZs {
-		if isZs(cp) != expected {
-			t.Errorf("U+%04X: isZs() = %v, want %v", cp, isZs(cp), expected)
+func TestZsExhaustive(t *testing.T) {
+	// Exhaustive check: every non-surrogate code point is classified Zs or
+	// not-Zs by isZs(), compared against the independent expectedZsRanges table.
+	total := 0
+	mismatches := 0
+	zsCount := 0
+	for cp := rune(0); cp <= 0x10FFFF; cp++ {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
 		}
+		total++
+		expected := inRanges(cp, expectedZsRanges)
+		actual := isZs(cp)
+		if expected {
+			zsCount++
+		}
+		if expected != actual {
+			mismatches++
+			if mismatches <= 10 {
+				t.Errorf("U+%04X: Zs expected=%v actual=%v", cp, expected, actual)
+			}
+		}
+	}
+	t.Logf("Zs exhaustive: checked %d code points, %d are Zs, %d mismatches",
+		total, zsCount, mismatches)
+	if mismatches > 0 {
+		t.Errorf("Zs exhaustive: %d mismatches between isZs() and expectedZsRanges", mismatches)
 	}
 }
 
-func TestControlParity(t *testing.T) {
-	// Explicit Unicode 15.0 Cc list - must match JavaScript isControl()
-	expectedControl := map[rune]bool{
-		0x0000: true, 0x001F: true, 0x007F: true, 0x009F: true,
-		0x0020: false, 0x00A0: false, 0x0041: false,
-	}
-	for cp, expected := range expectedControl {
-		if isControl(cp) != expected {
-			t.Errorf("U+%04X: isControl() = %v, want %v", cp, isControl(cp), expected)
+func TestCcExhaustive(t *testing.T) {
+	// Exhaustive check: every non-surrogate code point is classified Cc or
+	// not-Cc by isCc(), compared against the independent expectedCcRanges table.
+	total := 0
+	mismatches := 0
+	ccCount := 0
+	for cp := rune(0); cp <= 0x10FFFF; cp++ {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
 		}
+		total++
+		expected := inRanges(cp, expectedCcRanges)
+		actual := isCc(cp)
+		if expected {
+			ccCount++
+		}
+		if expected != actual {
+			mismatches++
+			if mismatches <= 10 {
+				t.Errorf("U+%04X: Cc expected=%v actual=%v", cp, expected, actual)
+			}
+		}
+	}
+	t.Logf("Cc exhaustive: checked %d code points, %d are Cc, %d mismatches",
+		total, ccCount, mismatches)
+	if mismatches > 0 {
+		t.Errorf("Cc exhaustive: %d mismatches between isCc() and expectedCcRanges", mismatches)
 	}
 }
 
-func TestCcParity(t *testing.T) {
-	// Explicit Unicode 15.0 Cc list - must match JavaScript isCc()
-	expectedCc := map[rune]bool{
-		0x0000: true, 0x001F: true, 0x007F: true, 0x009F: true,
-		0x0020: false, 0x00A0: false, 0x0041: false,
-	}
-	for cp, expected := range expectedCc {
-		if isCc(cp) != expected {
-			t.Errorf("U+%04X: isCc() = %v, want %v", cp, isCc(cp), expected)
+func TestControlExhaustive(t *testing.T) {
+	// Exhaustive check: every non-surrogate code point is classified Control or
+	// not-Control by isControl(), compared against the independent expectedCcRanges
+	// table (Control == Cc in Unicode 15.0).
+	total := 0
+	mismatches := 0
+	controlCount := 0
+	for cp := rune(0); cp <= 0x10FFFF; cp++ {
+		if cp >= 0xD800 && cp <= 0xDFFF {
+			continue
 		}
+		total++
+		expected := inRanges(cp, expectedCcRanges)
+		actual := isControl(cp)
+		if expected {
+			controlCount++
+		}
+		if expected != actual {
+			mismatches++
+			if mismatches <= 10 {
+				t.Errorf("U+%04X: Control expected=%v actual=%v", cp, expected, actual)
+			}
+		}
+	}
+	t.Logf("Control exhaustive: checked %d code points, %d are Control, %d mismatches",
+		total, controlCount, mismatches)
+	if mismatches > 0 {
+		t.Errorf("Control exhaustive: %d mismatches between isControl() and expectedCcRanges", mismatches)
+	}
+}
+
+func TestCategoryRangeCounts(t *testing.T) {
+	// Document the expected number of code points in each category, as defined
+	// by the independent tables. These are the counts the production helpers
+	// must match.
+	cfExpected := countRanges(expectedCfRanges)
+	wsExpected := countRanges(expectedWhitespaceRanges)
+	zsExpected := countRanges(expectedZsRanges)
+	ccExpected := countRanges(expectedCcRanges)
+
+	t.Logf("Expected category counts: Cf=%d Whitespace=%d Zs=%d Cc=%d",
+		cfExpected, wsExpected, zsExpected, ccExpected)
+
+	if cfExpected != 170 {
+		t.Errorf("expected Cf range count = 170, got %d", cfExpected)
+	}
+	if wsExpected != 25 {
+		t.Errorf("expected Whitespace range count = 25, got %d", wsExpected)
+	}
+	if zsExpected != 17 {
+		t.Errorf("expected Zs range count = 17, got %d", zsExpected)
+	}
+	if ccExpected != 65 {
+		t.Errorf("expected Cc range count = 65, got %d", ccExpected)
 	}
 }
