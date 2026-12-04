@@ -51,12 +51,13 @@ function isCf(cp) {
         (cp >= 0x202A && cp <= 0x202E) ||   // Directional formatting
         (cp >= 0x2060 && cp <= 0x2064) ||   // Word joiner, invisible math
         cp === 0x2066 || cp === 0x2067 || cp === 0x2068 || cp === 0x2069 ||
+        (cp >= 0x206A && cp <= 0x206F) ||   // Deprecated format characters (U+206A-U+206F)
         // BOM
         cp === 0xFEFF ||
         // Interlinear annotation anchors
         (cp >= 0xFFF9 && cp <= 0xFFFB) ||
-        // Egyptian hieroglyphs (Unicode 14.0+ extends to U+13440)
-        (cp >= 0x13430 && cp <= 0x13440) ||
+        // Egyptian hieroglyphs (Unicode 14.0+ extends to U+1343F)
+        (cp >= 0x13430 && cp <= 0x1343F) ||
         // Shorthand controls
         (cp >= 0x1BCA0 && cp <= 0x1BCA3) ||
         // Musical symbols
@@ -181,6 +182,12 @@ const testVectors = [
     { name: "trailing_ps", input: "Alice ", expected: false },
     { name: "internal_tab", input: "A\u0009B", expected: false },
     { name: "internal_newline", input: "A\u000A B", expected: false },
+    { name: "cf_u206a", input: "A\u206AB", expected: false },
+    { name: "cf_u206b", input: "A\u206BB", expected: false },
+    { name: "cf_u206c", input: "A\u206CB", expected: false },
+    { name: "cf_u206d", input: "A\u206DB", expected: false },
+    { name: "cf_u206e", input: "A\u206EB", expected: false },
+    { name: "cf_u206f", input: "A\u206FB", expected: false },
     { name: "leading_nbsp", input: " Alice", expected: false },
     { name: "trailing_nbsp", input: "Alice ", expected: false },
     { name: "leading_ogham", input: " Alice", expected: false },

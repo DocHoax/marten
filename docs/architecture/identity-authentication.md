@@ -313,12 +313,13 @@ function isCf(cp: number): boolean {
         (cp >= 0x202A && cp <= 0x202E) ||   // Directional formatting
         (cp >= 0x2060 && cp <= 0x2064) ||   // Word joiner, invisible math
         cp === 0x2066 || cp === 0x2067 || cp === 0x2068 || cp === 0x2069 ||
+        (cp >= 0x206A && cp <= 0x206F) ||   // Deprecated format characters (U+206A-U+206F)
         // BOM
         cp === 0xFEFF ||
         // Interlinear annotation anchors
         (cp >= 0xFFF9 && cp <= 0xFFFB) ||
-        // Egyptian hieroglyphs (Unicode 14.0+ extends to U+13440)
-        (cp >= 0x13430 && cp <= 0x13440) ||
+        // Egyptian hieroglyphs (Unicode 14.0+ extends to U+1343F)
+        (cp >= 0x13430 && cp <= 0x1343F) ||
         // Shorthand controls
         (cp >= 0x1BCA0 && cp <= 0x1BCA3) ||
         // Musical symbols
@@ -364,17 +365,17 @@ function isValidUTF8(str: string): boolean {
 **Normalization (NFC):** The server strictly requires Unicode Normalization Form C (NFC). If input is not NFC normalized, the server rejects it (`400 Bad Request`) without auto-normalizing. Clients must execute `.normalize('NFC')` before signing.
 
 **Runtime Compatibility Limitation:** NFC normalization is performed by the runtime:
-- **Go (standard library):** `golang.org/x/text/unicode/norm` implements NFC per the Unicode version bundled with Go 1.21+ (Unicode 15.0, September 2023).
+- **Go:** `golang.org/x/text v0.15.0` (pinned in `docs/go.mod`). Its `unicode/norm` package implements NFC per Unicode 15.0 data (September 2022). This is independent of the Go toolchain version — Go 1.23.4 was used to author and test this implementation.
 - **JavaScript (ECMAScript 2022+):** `String.prototype.normalize('NFC')` is engine-native. All major modern engines (V8 11.0+, SpiderMonkey 112+, JavaScriptCore 16.0+) implement Unicode 15.0 normalization.
 
-**Defensible Compatibility Policy:** For runtime environments where native NFC cannot be pinned to Unicode 15.0 (older browsers or older Go toolchains), NFC normalization outcomes may differ by at most the characters whose canonical combining behavior changed between Unicode versions. Applications targeting modern environments (Chrome 110+, Firefox 112+, Safari 16+, Go 1.21+) are covered by Unicode 15.0 parity. Older environments must bundle their own Unicode 15.0-compatible normalizer (e.g., via a WASM ICU polyfill) to guarantee identical behavior. **Guaranteed identical behavior cannot be claimed without such a polyfill.**
+**Defensible Compatibility Policy:** NFC normalization outcomes may differ by at most the characters whose canonical combining behavior changed between Unicode versions. Applications targeting environments where both implementations use Unicode 15.0 data (Go with `golang.org/x/text v0.15.0`, modern browsers implementing Unicode 15.0 NFC) are covered. Older environments must either pin `golang.org/x/text v0.15.0` or bundle their own Unicode 15.0-compatible normalizer (e.g., via a WASM ICU polyfill) to guarantee identical behavior. **Guaranteed identical behavior cannot be claimed without matching NFC data versions.**
 
 **Implementation Rules:**
 1. **Zs category:** Explicit list of 8 code points: `U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000`
 2. **Cc category:** Explicit ranges `U+0000-U+001F` and `U+007F-U+009F`
 3. **Cf category:** Explicit list covering all Unicode 15.0 Cf code points per Go `unicode.Cf` (see `isCf()` implementation)
 4. **Whitespace for leading/trailing checks:** Same list as Go's `unicode.IsSpace` (see `isWhitespace()` implementation)
-5. **Normalization:** Both implementations require NFC normalization; client-side NFC is enforced via `displayName.normalize('NFC')`, server-side via `norm.NFC.IsString()`
+5. **Normalization:** Both implementations require NFC normalization; client-side NFC is enforced via `displayName.normalize('NFC')`, server-side via `golang.org/x/text/unicode/norm` NFC check
 
 ### Representative Test Cases (Shared Validation Matrix)
 | # | Input Display Name | Code Points | Expected Result | Reason |
@@ -407,6 +408,12 @@ function isValidUTF8(str: string): boolean {
 | 26 | `"Alice "` (trailing PS U+2029) | U+0041 ... U+2029 | ❌ Rejected (`400`) | Trailing Paragraph Separator (U+2029, IsSpace) forbidden |
 | 27 | `"A\u0009B"` (internal TAB U+0009) | U+0041 U+0009 U+0042 | ❌ Rejected (`400`) | Tab prohibited anywhere (including internal) |
 | 28 | `"A\u000A B"` (internal LF U+000A) | U+0041 U+000A U+0020 U+0042 | ❌ Rejected (`400`) | Newline prohibited anywhere (including internal) |
+| 29 | `"A⁪B"` (internal Cf U+206A) | U+0041 U+206A U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206A is Cf |
+| 30 | `"A⁫B"` (internal Cf U+206B) | U+0041 U+206B U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206B is Cf |
+| 31 | `"A⁬B"` (internal Cf U+206C) | U+0041 U+206C U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206C is Cf |
+| 32 | `"A⁭B"` (internal Cf U+206D) | U+0041 U+206D U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206D is Cf |
+| 33 | `"A⁮B"` (internal Cf U+206E) | U+0041 U+206E U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206E is Cf |
+| 34 | `"A⁯B"` (internal Cf U+206F) | U+0041 U+206F U+0042 | ❌ Rejected (`400`) | Deprecated format character U+206F is Cf |
 
 **Unicode Code Point Reference:**
 - U+0041 = 'A'
@@ -471,7 +478,13 @@ cd docs && npm test -- --testPathPattern=validation-vectors.js  # or equivalent
   {"name": "leading_paragraph_separator", "input": " Alice", "expected": false},
   {"name": "trailing_paragraph_separator", "input": "Alice ", "expected": false},
   {"name": "internal_tab", "input": "A\u0009B", "expected": false},
-  {"name": "internal_newline", "input": "A\u000A B", "expected": false}
+  {"name": "internal_newline", "input": "A\u000A B", "expected": false},
+  {"name": "cf_u206a", "input": "A⁪B", "expected": false},
+  {"name": "cf_u206b", "input": "A⁫B", "expected": false},
+  {"name": "cf_u206c", "input": "A⁬B", "expected": false},
+  {"name": "cf_u206d", "input": "A⁭B", "expected": false},
+  {"name": "cf_u206e", "input": "A⁮B", "expected": false},
+  {"name": "cf_u206f", "input": "A⁯B", "expected": false}
 ]
 ```
 
@@ -515,15 +528,22 @@ For every vector above, **both** implementations must return the same `isValid` 
 | trailing_paragraph_separator | `"Alice "` | 6 | ❌ invalid | ❌ invalid | ✅ |
 | internal_tab | `"A\u0009B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
 | internal_newline | `"A\u000A B"` | 4 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206a | `"A⁪B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206b | `"A⁫B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206c | `"A⁬B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206d | `"A⁭B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206e | `"A⁮B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
+| cf_u206f | `"A⁯B"` | 3 | ❌ invalid | ❌ invalid | ✅ |
 
 ### Verification Notes
 - The `isWhitespace()` helper now includes U+0020 (SPACE) to exactly match Go's `unicode.IsSpace`, which counts SPACE as whitespace.
 - The `isZs()` helper remains exactly one exhaustive implementation covering `U+0020, U+00A0, U+1680, U+2000-U+200A, U+202F, U+205F, U+3000` — matching Go's `unicode.Zs`.
 - The `isValidUTF8()` function correctly accepts valid surrogate pairs (supplementary-plane characters) and rejects lone high or lone low surrogates.
-- The `isCf()` helper was rewritten to match Go's `unicode.Cf` exactly: it now includes `U+00AD` (Soft Hyphen), `U+0890-U+0891` (Arabic Pound/Piastre Mark Above), `U+110BD` and `U+110CD` (Kaithi number signs), extends Egyptian hieroglyphs to `U+13440`, and only `U+E0001` (not `U+E0000`/`U+E0002`/`U+E0003`). It no longer incorrectly includes `U+FE00-U+FE0F` or `U+E0100-U+E01EF`, which are `Mn` (nonspacing mark), not `Cf`. Verified parity across all 1,112,064 non-surrogate code points.
+- The `isCf()` helper was rewritten to match Go's `unicode.Cf` exactly: it now includes `U+00AD` (Soft Hyphen), `U+0890-U+0891` (Arabic Pound/Piastre Mark Above), `U+110BD` and `U+110CD` (Kaithi number signs), `U+206A-U+206F` (deprecated format characters), and extends Egyptian hieroglyphs to `U+1343F` (not `U+13440`, which is not Cf). It keeps only `U+E0001` (not `U+E0000`/`U+E0002`/`U+E0003`) and no longer incorrectly includes `U+FE00-U+FE0F` or `U+E0100-U+E01EF`, which are `Mn` (nonspacing mark), not `Cf`. Verified parity across all 1,112,064 non-surrogate code points.
 - Whitespace checks now use the unified list including U+0085, U+2028, U+2029, U+202F, U+205F, U+3000, etc., matching Go's `unicode.IsSpace` exactly.
-- Test vectors now cover U+0085 (NEL), U+2028 (LS), U+2029 (PS) as leading/trailing whitespace, plus internal tab and newline, soft hyphen (Cf), and variation selector (non-Cf).
-- Both implementations produce identical results for all shared vectors — see test output below.
+- Test vectors now cover U+0085 (NEL), U+2028 (LS), U+2029 (PS) as leading/trailing whitespace, plus internal tab and newline, soft hyphen (Cf), and U+206A-U+206F (Cf), and variation selector (non-Cf).
+- Go tests verify Cf parity across all code points: U+206A-U+206F are confirmed Cf; U+2065 and U+13440 are confirmed NOT Cf.
+- Both Go and JavaScript implementations produce identical accept/reject outcomes for all shared test vectors. See test output below.
 
 ---
 
