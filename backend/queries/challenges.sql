@@ -17,17 +17,17 @@ FOR UPDATE;
 -- name: MarkChallengeUsed :exec
 UPDATE challenges
 SET used = TRUE
-WHERE id = $1;
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
 -- name: IncrementChallengeFailedAttempts :exec
 UPDATE challenges
 SET failed_attempts = failed_attempts + 1
-WHERE id = $1;
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
 -- name: LockoutChallenge :exec
 UPDATE challenges
 SET used = TRUE, failed_attempts = 3
-WHERE id = $1;
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
 -- name: CleanExpiredChallenges :exec
 DELETE FROM challenges

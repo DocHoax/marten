@@ -71,7 +71,7 @@ func (q *Queries) GetChallengeById(ctx context.Context, id string) (Challenge, e
 const incrementChallengeFailedAttempts = `-- name: IncrementChallengeFailedAttempts :exec
 UPDATE challenges
 SET failed_attempts = failed_attempts + 1
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) IncrementChallengeFailedAttempts(ctx context.Context, id string) error {
@@ -104,7 +104,7 @@ func (q *Queries) LockChallenge(ctx context.Context, id string) (Challenge, erro
 const lockoutChallenge = `-- name: LockoutChallenge :exec
 UPDATE challenges
 SET used = TRUE, failed_attempts = 3
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) LockoutChallenge(ctx context.Context, id string) error {
@@ -115,7 +115,7 @@ func (q *Queries) LockoutChallenge(ctx context.Context, id string) error {
 const markChallengeUsed = `-- name: MarkChallengeUsed :exec
 UPDATE challenges
 SET used = TRUE
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) MarkChallengeUsed(ctx context.Context, id string) error {

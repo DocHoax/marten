@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,11 +143,55 @@ func runMigrations(t *testing.T) {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
 
+	// 1. Ensure clean slate down
 	if err := m.Down(); err != nil && err != migrate.ErrNoChange {
-		t.Logf("migrate down note: %v", err)
+		t.Fatalf("failed to migrate down: %v", err)
 	}
+
+	// Verify schema is removed (tables should not exist)
+	pool := getTestDB(t)
+	defer pool.Close()
+	ctx := context.Background()
+	var tableExists bool
+	err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'identities')").Scan(&tableExists)
+	if err != nil {
+		t.Fatalf("failed to query table existence: %v", err)
+	}
+	if tableExists {
+		t.Fatalf("expected tables to be dropped after migration down")
+	}
+
+	v, dirty, err := m.Version()
+	if err != nil && err != migrate.ErrNilVersion {
+		t.Fatalf("failed to get migration version: %v", err)
+	}
+	if dirty {
+		t.Fatalf("migration version is dirty after down")
+	}
+	if err == nil && v != 0 {
+		t.Fatalf("expected version 0 or ErrNilVersion after down, got %d", v)
+	}
+
+	// 2. Migrate up
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 		t.Fatalf("failed to migrate up: %v", err)
+	}
+
+	vUp, dirtyUp, err := m.Version()
+	if err != nil {
+		t.Fatalf("failed to get migration version after up: %v", err)
+	}
+	if dirtyUp {
+		t.Fatalf("migration version is dirty after up")
+	}
+	if vUp < 2 {
+		t.Fatalf("expected migration version >= 2 after up, got %d", vUp)
+	}
+
+	// Confirm schema is fully restored
+	err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'identities')").Scan(&tableExists)
+	if err != nil || !tableExists {
+		t.Fatalf("expected identities table to exist after migrate up, err: %v", err)
 	}
 }
 
@@ -184,11 +229,43 @@ func TestRepositoryIntegration(t *testing.T) {
 	if err == nil {
 		t.Errorf("expected error for short public key, got nil")
 	}
+	_, err = repo.CreateIdentity(ctx, make([]byte, 33), "Long")
+	if err == nil {
+		t.Errorf("expected error for long public key, got nil")
+	}
+
+	// Get identity by public key and invalid key check
+	fetchedIdent, err := repo.GetIdentityByPublicKey(ctx, pubKey1)
+	if err != nil || fetchedIdent == nil || fetchedIdent.ID != ident.ID {
+		t.Errorf("failed to get identity by public key: %v", err)
+	}
+	_, err = repo.GetIdentityByPublicKey(ctx, []byte("short"))
+	if err == nil {
+		t.Errorf("expected error getting identity with invalid key length")
+	}
+
+	exists, err := repo.PublicKeyExists(ctx, pubKey1)
+	if err != nil || !exists {
+		t.Errorf("expected public key existence true")
+	}
+	_, err = repo.PublicKeyExists(ctx, []byte("short"))
+	if err == nil {
+		t.Errorf("expected error checking public key existence with invalid length")
+	}
 
 	// 2. Registration Nonce lifecycle, length constraints, and failed attempts / lockout
 	nonceBytes := make([]byte, 32)
 	copy(nonceBytes, "nonce1-32-bytes-exact-length!!!!!")
 	expiresAt := time.Now().Add(1 * time.Minute)
+
+	_, err = repo.CreateRegistrationNonce(ctx, []byte("short"), nonceBytes, expiresAt)
+	if err == nil {
+		t.Errorf("expected error creating nonce with short public key")
+	}
+	_, err = repo.CreateRegistrationNonce(ctx, pubKey1, []byte("short"), expiresAt)
+	if err == nil {
+		t.Errorf("expected error creating nonce with short nonce bytes")
+	}
 
 	n, err := repo.CreateRegistrationNonce(ctx, pubKey1, nonceBytes, expiresAt)
 	if err != nil {
@@ -198,7 +275,7 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("unexpected initial nonce state: %+v", n)
 	}
 
-	// Test transaction locking and failed attempt updates & exhaustion (failed_attempts >= 3)
+	// Test transaction locking and failed attempt progression & exhaustion (failed_attempts >= 3)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("failed to begin tx: %v", err)
@@ -213,7 +290,7 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected to lock nonce %s", n.ID)
 	}
 
-	// Simulate 3 failed attempts (exhaustion/lockout)
+	// Simulate 3 failed attempt increments
 	if err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
 		t.Errorf("failed to increment nonce attempts 1: %v", err)
 	}
@@ -227,7 +304,7 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Fatalf("failed to commit tx: %v", err)
 	}
 
-	// Verify exhausted nonce cannot be locked anymore
+	// Verify exhausted nonce cannot be locked or updated further
 	tx2, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("failed to begin tx2: %v", err)
@@ -239,14 +316,48 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Fatalf("unexpected error locking exhausted nonce: %v", err)
 	}
 	if lockedExhaustedNonce != nil {
-		t.Errorf("expected exhausted/locked nonce (failed_attempts >= 3 or used = true) NOT to be lockable")
+		t.Errorf("expected exhausted/locked nonce NOT to be lockable")
+	}
+
+	// Attempting to update an exhausted/used nonce should have no effect due to guard conditions in queries
+	if err := repo.IncrementNonceFailedAttempts(ctx, tx2, n.ID); err != nil {
+		t.Errorf("unexpected error on incrementing exhausted nonce: %v", err)
+	}
+	if err := repo.MarkNonceUsed(ctx, tx2, n.ID); err != nil {
+		t.Errorf("unexpected error on marking exhausted nonce used: %v", err)
 	}
 	tx2.Rollback(ctx)
 
-	// 3. Authentication Challenges & Foreign Key Integrity & Exhaustion
+	// 3. Test attempts against expired records
+	expiredNonceBytes := make([]byte, 32)
+	copy(expiredNonceBytes, "expirednonce-32-bytes-exact-len!!")
+	_, err = repo.CreateRegistrationNonce(ctx, pubKey1, expiredNonceBytes, time.Now().Add(-1*time.Minute))
+	if err != nil {
+		t.Fatalf("failed to create expired nonce: %v", err)
+	}
+	txExpired, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin txExpired: %v", err)
+	}
+	defer txExpired.Rollback(ctx)
+	lockedExpired, err := repo.LockRegistrationNonce(ctx, txExpired, pubKey1)
+	if err != nil {
+		t.Fatalf("error locking expired nonce: %v", err)
+	}
+	if lockedExpired != nil {
+		t.Errorf("expected expired nonce not to be lockable")
+	}
+	txExpired.Rollback(ctx)
+
+	// 4. Authentication Challenges & Foreign Key Integrity & Exhaustion & Invalid length
 	challengeBytes := make([]byte, 32)
 	copy(challengeBytes, "challenge-32-bytes-exact-length!")
 	chalExpires := time.Now().Add(1 * time.Minute)
+
+	_, err = repo.CreateChallenge(ctx, ident.ID, []byte("short"), chalExpires)
+	if err == nil {
+		t.Errorf("expected error creating challenge with short bytes")
+	}
 
 	chal, err := repo.CreateChallenge(ctx, ident.ID, challengeBytes, chalExpires)
 	if err != nil {
@@ -272,6 +383,13 @@ func TestRepositoryIntegration(t *testing.T) {
 	if err := repo.LockoutChallenge(ctx, tx3, chal.ID); err != nil {
 		t.Errorf("failed to lockout challenge: %v", err)
 	}
+	// Test updating exhausted challenge
+	if err := repo.IncrementChallengeFailedAttempts(ctx, tx3, chal.ID); err != nil {
+		t.Errorf("unexpected error incrementing exhausted challenge: %v", err)
+	}
+	if err := repo.MarkChallengeUsed(ctx, tx3, chal.ID); err != nil {
+		t.Errorf("unexpected error marking exhausted challenge used: %v", err)
+	}
 	tx3.Commit(ctx)
 
 	// Verify exhausted challenge cannot be locked
@@ -296,12 +414,24 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected FK violation for non-existent identity_id, got nil")
 	}
 
-	// 4. Sessions: multiple active sessions per identity, token hash uniqueness, revocation
+	// 5. Sessions: multiple active sessions per identity, token hash uniqueness, expiration, revocation
 	tokenHash1 := make([]byte, 32)
 	copy(tokenHash1, "tokenhash1-32-bytes-exact-length!!")
 	tokenHash2 := make([]byte, 32)
 	copy(tokenHash2, "tokenhash2-32-bytes-exact-length!!")
+	tokenHashExpired := make([]byte, 32)
+	copy(tokenHashExpired, "tokenhashexp-32-bytes-exact-len!!")
 	sessionExpires := time.Now().Add(24 * time.Hour)
+	sessionExpiredTime := time.Now().Add(-1 * time.Hour)
+
+	_, err = repo.CreateSession(ctx, ident.ID, []byte("short"), sessionExpires)
+	if err == nil {
+		t.Errorf("expected error creating session with short token hash")
+	}
+	_, err = repo.GetSessionByTokenHash(ctx, []byte("short"))
+	if err == nil {
+		t.Errorf("expected error getting session with short token hash")
+	}
 
 	sess1, err := repo.CreateSession(ctx, ident.ID, tokenHash1, sessionExpires)
 	if err != nil {
@@ -318,13 +448,26 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected session 2 ID")
 	}
 
+	// Expired session creation & retrieval rejection
+	_, err = repo.CreateSession(ctx, ident.ID, tokenHashExpired, sessionExpiredTime)
+	if err != nil {
+		t.Fatalf("failed to create expired session: %v", err)
+	}
+	retExpiredSess, err := repo.GetSessionByTokenHash(ctx, tokenHashExpired)
+	if err != nil {
+		t.Fatalf("error getting expired session: %v", err)
+	}
+	if retExpiredSess != nil {
+		t.Errorf("expected expired session to be rejected by GetSessionByTokenHash")
+	}
+
 	// Duplicate session token hash must fail uniqueness constraint
 	_, err = repo.CreateSession(ctx, ident.ID, tokenHash1, sessionExpires)
 	if err == nil {
 		t.Errorf("expected uniqueness violation for duplicate session token hash, got nil")
 	}
 
-	// Get sessions by identity ID (multiple active sessions)
+	// Get sessions by identity ID (multiple active sessions, excluding expired ones)
 	activeSessions, err := repo.GetSessionsByIdentityID(ctx, ident.ID)
 	if err != nil {
 		t.Fatalf("failed to get active sessions: %v", err)
@@ -357,8 +500,123 @@ func TestRepositoryIntegration(t *testing.T) {
 		t.Errorf("expected 0 active sessions after full revocation, got %d", len(activeSessionsAfter))
 	}
 
-	// 5. Expired record cleanup
+	// 6. Identity deletion cascading foreign-key behavior
+	pubKeyCasc := make([]byte, 32)
+	copy(pubKeyCasc, "pubkey-cascade-32-bytes-exact-l!!")
+	identCasc, err := repo.CreateIdentity(ctx, pubKeyCasc, "Bob")
+	if err != nil {
+		t.Fatalf("failed to create cascade identity: %v", err)
+	}
+	chalCascBytes := make([]byte, 32)
+	copy(chalCascBytes, "chalcascade-32-bytes-exact-len!!")
+	_, err = repo.CreateChallenge(ctx, identCasc.ID, chalCascBytes, time.Now().Add(1*time.Minute))
+	if err != nil {
+		t.Fatalf("failed to create challenge for cascade: %v", err)
+	}
+	_, err = repo.CreateSession(ctx, identCasc.ID, tokenHash1, sessionExpires) // reuse tokenHash1 since it was deleted
+	if err != nil {
+		t.Fatalf("failed to create session for cascade: %v", err)
+	}
+
+	// Delete identity and verify cascade deletion of challenges and sessions
+	_, err = pool.Exec(ctx, "DELETE FROM identities WHERE id = $1", identCasc.ID)
+	if err != nil {
+		t.Fatalf("failed to delete identity: %v", err)
+	}
+	var challengeCount, sessionCount int
+	err = pool.QueryRow(ctx, "SELECT COUNT(*) FROM challenges WHERE identity_id = $1", identCasc.ID).Scan(&challengeCount)
+	if err != nil || challengeCount != 0 {
+		t.Errorf("expected challenges to cascade delete, count: %d", challengeCount)
+	}
+	err = pool.QueryRow(ctx, "SELECT COUNT(*) FROM sessions WHERE identity_id = $1", identCasc.ID).Scan(&sessionCount)
+	if err != nil || sessionCount != 0 {
+		t.Errorf("expected sessions to cascade delete, count: %d", sessionCount)
+	}
+
+	// 7. Expired record cleanup
 	if err := repo.CleanExpiredRecords(ctx); err != nil {
 		t.Errorf("failed to clean expired records: %v", err)
 	}
+}
+
+// 8. PostgreSQL Concurrency Tests for Registration Nonces and Authentication Challenges
+func TestRepositoryConcurrency(t *testing.T) {
+	pool := getTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	runMigrations(t)
+
+	repo := NewRepository(pool)
+	ctx := context.Background()
+
+	// Setup shared identity & nonce for concurrency test
+	pubKeyConc := make([]byte, 32)
+	copy(pubKeyConc, "pubkeyconc-32-bytes-exact-length!")
+	nonceConcBytes := make([]byte, 32)
+	copy(nonceConcBytes, "nonceconc-32-bytes-exact-length!!")
+
+	_, err := repo.CreateRegistrationNonce(ctx, pubKeyConc, nonceConcBytes, time.Now().Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("failed to create concurrency nonce: %v", err)
+	}
+
+	// Concurrent race for locking and consuming the same registration nonce
+	var wg sync.WaitGroup
+	workers := 10
+	successCount := 0
+	var mu sync.Mutex
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				return
+			}
+			defer tx.Rollback(ctx)
+
+			locked, err := repo.LockRegistrationNonce(ctx, tx, pubKeyConc)
+			if err != nil || locked == nil {
+				return
+			}
+
+			// Simulate processing time
+			time.Sleep(10 * time.Millisecond)
+
+			if err := repo.MarkNonceUsed(ctx, tx, locked.ID); err != nil {
+				return
+			}
+
+			if err := tx.Commit(ctx); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if successCount != 1 {
+		t.Errorf("expected exactly 1 successful transaction consuming the nonce under concurrency, got %d", successCount)
+	}
+
+	// Verify nonce is marked used and cannot be locked again
+	txVerify, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin verify tx: %v", err)
+	}
+	defer txVerify.Rollback(ctx)
+	finalLock, err := repo.LockRegistrationNonce(ctx, txVerify, pubKeyConc)
+	if err != nil {
+		t.Fatalf("error checking final lock: %v", err)
+	}
+	if finalLock != nil {
+		t.Errorf("expected consumed nonce not to be lockable")
+	}
+	txVerify.Rollback(ctx)
 }

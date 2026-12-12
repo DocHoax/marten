@@ -73,7 +73,7 @@ func (q *Queries) GetActiveRegistrationNonce(ctx context.Context, publicKey []by
 const incrementRegistrationNonceFailedAttempts = `-- name: IncrementRegistrationNonceFailedAttempts :exec
 UPDATE registration_nonces
 SET failed_attempts = failed_attempts + 1
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) error {
@@ -108,7 +108,7 @@ func (q *Queries) LockRegistrationNonce(ctx context.Context, publicKey []byte) (
 const lockoutRegistrationNonce = `-- name: LockoutRegistrationNonce :exec
 UPDATE registration_nonces
 SET used = TRUE, failed_attempts = 3
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) LockoutRegistrationNonce(ctx context.Context, id string) error {
@@ -119,7 +119,7 @@ func (q *Queries) LockoutRegistrationNonce(ctx context.Context, id string) error
 const markRegistrationNonceUsed = `-- name: MarkRegistrationNonceUsed :exec
 UPDATE registration_nonces
 SET used = TRUE
-WHERE id = $1
+WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
 func (q *Queries) MarkRegistrationNonceUsed(ctx context.Context, id string) error {
