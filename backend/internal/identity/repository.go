@@ -108,16 +108,19 @@ func (r *Repository) LockRegistrationNonce(ctx context.Context, tx pgx.Tx, publi
 	return &res, nil
 }
 
-func (r *Repository) MarkNonceUsed(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).MarkRegistrationNonceUsed(ctx, id)
+func (r *Repository) MarkNonceUsed(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).MarkRegistrationNonceUsed(ctx, id)
+	return n, err
 }
 
-func (r *Repository) IncrementNonceFailedAttempts(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).IncrementRegistrationNonceFailedAttempts(ctx, id)
+func (r *Repository) IncrementNonceFailedAttempts(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).IncrementRegistrationNonceFailedAttempts(ctx, id)
+	return n, err
 }
 
-func (r *Repository) LockoutNonce(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).LockoutRegistrationNonce(ctx, id)
+func (r *Repository) LockoutNonce(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).LockoutRegistrationNonce(ctx, id)
+	return n, err
 }
 
 // ---------------------------------------------------------------------------
@@ -150,16 +153,19 @@ func (r *Repository) LockChallenge(ctx context.Context, tx pgx.Tx, id string) (*
 	return &res, nil
 }
 
-func (r *Repository) MarkChallengeUsed(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).MarkChallengeUsed(ctx, id)
+func (r *Repository) MarkChallengeUsed(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).MarkChallengeUsed(ctx, id)
+	return n, err
 }
 
-func (r *Repository) IncrementChallengeFailedAttempts(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).IncrementChallengeFailedAttempts(ctx, id)
+func (r *Repository) IncrementChallengeFailedAttempts(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).IncrementChallengeFailedAttempts(ctx, id)
+	return n, err
 }
 
-func (r *Repository) LockoutChallenge(ctx context.Context, tx pgx.Tx, id string) error {
-	return r.txQueries(tx).LockoutChallenge(ctx, id)
+func (r *Repository) LockoutChallenge(ctx context.Context, tx pgx.Tx, id string) (int64, error) {
+	n, err := r.txQueries(tx).LockoutChallenge(ctx, id)
+	return n, err
 }
 
 // ---------------------------------------------------------------------------

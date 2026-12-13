@@ -23,14 +23,14 @@ type Querier interface {
 	GetIdentityPublicKeyExists(ctx context.Context, publicKey []byte) (bool, error)
 	GetSessionByTokenHash(ctx context.Context, tokenHash []byte) (Session, error)
 	GetSessionsByIdentityId(ctx context.Context, identityID string) ([]Session, error)
-	IncrementChallengeFailedAttempts(ctx context.Context, id string) error
-	IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) error
+	IncrementChallengeFailedAttempts(ctx context.Context, id string) (int64, error)
+	IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) (int64, error)
 	LockChallenge(ctx context.Context, id string) (Challenge, error)
 	LockRegistrationNonce(ctx context.Context, publicKey []byte) (RegistrationNonce, error)
-	LockoutChallenge(ctx context.Context, id string) error
-	LockoutRegistrationNonce(ctx context.Context, id string) error
-	MarkChallengeUsed(ctx context.Context, id string) error
-	MarkRegistrationNonceUsed(ctx context.Context, id string) error
+	LockoutChallenge(ctx context.Context, id string) (int64, error)
+	LockoutRegistrationNonce(ctx context.Context, id string) (int64, error)
+	MarkChallengeUsed(ctx context.Context, id string) (int64, error)
+	MarkRegistrationNonceUsed(ctx context.Context, id string) (int64, error)
 	RevokeSessionByTokenHash(ctx context.Context, tokenHash []byte) error
 	RevokeSessionsByIdentityId(ctx context.Context, identityID string) error
 }

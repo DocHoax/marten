@@ -70,15 +70,18 @@ func (q *Queries) GetActiveRegistrationNonce(ctx context.Context, publicKey []by
 	return i, err
 }
 
-const incrementRegistrationNonceFailedAttempts = `-- name: IncrementRegistrationNonceFailedAttempts :exec
+const incrementRegistrationNonceFailedAttempts = `-- name: IncrementRegistrationNonceFailedAttempts :execrows
 UPDATE registration_nonces
 SET failed_attempts = failed_attempts + 1
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
-func (q *Queries) IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, incrementRegistrationNonceFailedAttempts, id)
-	return err
+func (q *Queries) IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, incrementRegistrationNonceFailedAttempts, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const lockRegistrationNonce = `-- name: LockRegistrationNonce :one
@@ -105,24 +108,30 @@ func (q *Queries) LockRegistrationNonce(ctx context.Context, publicKey []byte) (
 	return i, err
 }
 
-const lockoutRegistrationNonce = `-- name: LockoutRegistrationNonce :exec
+const lockoutRegistrationNonce = `-- name: LockoutRegistrationNonce :execrows
 UPDATE registration_nonces
 SET used = TRUE, failed_attempts = 3
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
-func (q *Queries) LockoutRegistrationNonce(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, lockoutRegistrationNonce, id)
-	return err
+func (q *Queries) LockoutRegistrationNonce(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, lockoutRegistrationNonce, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const markRegistrationNonceUsed = `-- name: MarkRegistrationNonceUsed :exec
+const markRegistrationNonceUsed = `-- name: MarkRegistrationNonceUsed :execrows
 UPDATE registration_nonces
 SET used = TRUE
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 `
 
-func (q *Queries) MarkRegistrationNonceUsed(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, markRegistrationNonceUsed, id)
-	return err
+func (q *Queries) MarkRegistrationNonceUsed(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, markRegistrationNonceUsed, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

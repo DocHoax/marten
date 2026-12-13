@@ -14,17 +14,17 @@ FROM challenges
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
 FOR UPDATE;
 
--- name: MarkChallengeUsed :exec
+-- name: MarkChallengeUsed :execrows
 UPDATE challenges
 SET used = TRUE
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
--- name: IncrementChallengeFailedAttempts :exec
+-- name: IncrementChallengeFailedAttempts :execrows
 UPDATE challenges
 SET failed_attempts = failed_attempts + 1
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
--- name: LockoutChallenge :exec
+-- name: LockoutChallenge :execrows
 UPDATE challenges
 SET used = TRUE, failed_attempts = 3
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;

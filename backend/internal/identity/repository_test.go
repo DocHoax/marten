@@ -148,17 +148,20 @@ func runMigrations(t *testing.T) {
 		t.Fatalf("failed to migrate down: %v", err)
 	}
 
-	// Verify schema is removed (tables should not exist)
+	// Verify schema is removed (all 4 Sprint 2A tables should not exist)
 	pool := getTestDB(t)
 	defer pool.Close()
 	ctx := context.Background()
-	var tableExists bool
-	err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'identities')").Scan(&tableExists)
-	if err != nil {
-		t.Fatalf("failed to query table existence: %v", err)
-	}
-	if tableExists {
-		t.Fatalf("expected tables to be dropped after migration down")
+	tables := []string{"identities", "registration_nonces", "challenges", "sessions"}
+	for _, tbl := range tables {
+		var tableExists bool
+		err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = $1)", tbl).Scan(&tableExists)
+		if err != nil {
+			t.Fatalf("failed to query table existence for %s: %v", tbl, err)
+		}
+		if tableExists {
+			t.Fatalf("expected table %s to be dropped after migration down", tbl)
+		}
 	}
 
 	v, dirty, err := m.Version()
@@ -188,10 +191,13 @@ func runMigrations(t *testing.T) {
 		t.Fatalf("expected migration version >= 2 after up, got %d", vUp)
 	}
 
-	// Confirm schema is fully restored
-	err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'identities')").Scan(&tableExists)
-	if err != nil || !tableExists {
-		t.Fatalf("expected identities table to exist after migrate up, err: %v", err)
+	// Confirm all 4 tables are fully restored
+	for _, tbl := range tables {
+		var tableExists bool
+		err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = $1)", tbl).Scan(&tableExists)
+		if err != nil || !tableExists {
+			t.Fatalf("expected table %s to exist after migrate up, err: %v", tbl, err)
+		}
 	}
 }
 
@@ -291,14 +297,14 @@ func TestRepositoryIntegration(t *testing.T) {
 	}
 
 	// Simulate 3 failed attempt increments
-	if err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
-		t.Errorf("failed to increment nonce attempts 1: %v", err)
+	if rows, err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
+		t.Errorf("failed to increment nonce attempts 1: rows=%d, err=%v", rows, err)
 	}
-	if err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
-		t.Errorf("failed to increment nonce attempts 2: %v", err)
+	if rows, err := repo.IncrementNonceFailedAttempts(ctx, tx, n.ID); err != nil {
+		t.Errorf("failed to increment nonce attempts 2: rows=%d, err=%v", rows, err)
 	}
-	if err := repo.LockoutNonce(ctx, tx, n.ID); err != nil {
-		t.Errorf("failed to lockout nonce: %v", err)
+	if rows, err := repo.LockoutNonce(ctx, tx, n.ID); err != nil {
+		t.Errorf("failed to lockout nonce: rows=%d, err=%v", rows, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		t.Fatalf("failed to commit tx: %v", err)
@@ -320,11 +326,11 @@ func TestRepositoryIntegration(t *testing.T) {
 	}
 
 	// Attempting to update an exhausted/used nonce should have no effect due to guard conditions in queries
-	if err := repo.IncrementNonceFailedAttempts(ctx, tx2, n.ID); err != nil {
-		t.Errorf("unexpected error on incrementing exhausted nonce: %v", err)
+	if rows, err := repo.IncrementNonceFailedAttempts(ctx, tx2, n.ID); err != nil || rows != 0 {
+		t.Errorf("expected 0 rows affected on incrementing exhausted nonce: rows=%d, err=%v", rows, err)
 	}
-	if err := repo.MarkNonceUsed(ctx, tx2, n.ID); err != nil {
-		t.Errorf("unexpected error on marking exhausted nonce used: %v", err)
+	if rows, err := repo.MarkNonceUsed(ctx, tx2, n.ID); err != nil || rows != 0 {
+		t.Errorf("expected 0 rows affected on marking exhausted nonce used: rows=%d, err=%v", rows, err)
 	}
 	tx2.Rollback(ctx)
 
@@ -380,15 +386,15 @@ func TestRepositoryIntegration(t *testing.T) {
 	if lockedChal == nil {
 		t.Errorf("expected to lock challenge %s", chal.ID)
 	}
-	if err := repo.LockoutChallenge(ctx, tx3, chal.ID); err != nil {
-		t.Errorf("failed to lockout challenge: %v", err)
+	if rows, err := repo.LockoutChallenge(ctx, tx3, chal.ID); err != nil {
+		t.Errorf("failed to lockout challenge: rows=%d, err=%v", rows, err)
 	}
 	// Test updating exhausted challenge
-	if err := repo.IncrementChallengeFailedAttempts(ctx, tx3, chal.ID); err != nil {
-		t.Errorf("unexpected error incrementing exhausted challenge: %v", err)
+	if rows, err := repo.IncrementChallengeFailedAttempts(ctx, tx3, chal.ID); err != nil || rows != 0 {
+		t.Errorf("expected 0 rows affected incrementing exhausted challenge: rows=%d, err=%v", rows, err)
 	}
-	if err := repo.MarkChallengeUsed(ctx, tx3, chal.ID); err != nil {
-		t.Errorf("unexpected error marking exhausted challenge used: %v", err)
+	if rows, err := repo.MarkChallengeUsed(ctx, tx3, chal.ID); err != nil || rows != 0 {
+		t.Errorf("expected 0 rows affected marking exhausted challenge used: rows=%d, err=%v", rows, err)
 	}
 	tx3.Commit(ctx)
 
@@ -587,7 +593,7 @@ func TestRepositoryConcurrency(t *testing.T) {
 			// Simulate processing time
 			time.Sleep(10 * time.Millisecond)
 
-			if err := repo.MarkNonceUsed(ctx, tx, locked.ID); err != nil {
+			if rows, err := repo.MarkNonceUsed(ctx, tx, locked.ID); err != nil || rows != 1 {
 				return
 			}
 
@@ -617,6 +623,91 @@ func TestRepositoryConcurrency(t *testing.T) {
 	}
 	if finalLock != nil {
 		t.Errorf("expected consumed nonce not to be lockable")
+	}
+	txVerify.Rollback(ctx)
+}
+
+func TestChallengeConcurrency(t *testing.T) {
+	pool := getTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	runMigrations(t)
+
+	repo := NewRepository(pool)
+	ctx := context.Background()
+
+	pubKeyChalConc := make([]byte, 32)
+	copy(pubKeyChalConc, "pubkeychalconc-32-bytes-exact-len!")
+	ident, err := repo.CreateIdentity(ctx, pubKeyChalConc, "Challenge Racer")
+	if err != nil {
+		t.Fatalf("failed to create identity for challenge concurrency: %v", err)
+	}
+
+	chalBytes := make([]byte, 32)
+	copy(chalBytes, "chalconc-32-bytes-exact-length!!")
+	chal, err := repo.CreateChallenge(ctx, ident.ID, chalBytes, time.Now().Add(5*time.Minute))
+	if err != nil {
+		t.Fatalf("failed to create concurrency challenge: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	workers := 10
+	successCount := 0
+	var mu sync.Mutex
+	startChan := make(chan struct{})
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startChan
+
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				return
+			}
+			defer tx.Rollback(ctx)
+
+			locked, err := repo.LockChallenge(ctx, tx, chal.ID)
+			if err != nil || locked == nil {
+				return
+			}
+
+			rows, err := repo.MarkChallengeUsed(ctx, tx, locked.ID)
+			if err != nil || rows != 1 {
+				return
+			}
+
+			if err := tx.Commit(ctx); err == nil {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
+	}
+
+	close(startChan)
+	wg.Wait()
+
+	if successCount != 1 {
+		t.Errorf("expected exactly 1 successful transaction consuming the challenge under concurrency, got %d", successCount)
+	}
+
+	// Verify challenge is marked used and cannot be locked again
+	txVerify, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("failed to begin verify tx: %v", err)
+	}
+	defer txVerify.Rollback(ctx)
+	finalLock, err := repo.LockChallenge(ctx, txVerify, chal.ID)
+	if err != nil {
+		t.Fatalf("error checking final lock: %v", err)
+	}
+	if finalLock != nil {
+		t.Errorf("expected consumed challenge not to be lockable")
 	}
 	txVerify.Rollback(ctx)
 }

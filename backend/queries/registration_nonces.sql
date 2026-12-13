@@ -18,17 +18,17 @@ ORDER BY created_at DESC
 LIMIT 1
 FOR UPDATE;
 
--- name: MarkRegistrationNonceUsed :exec
+-- name: MarkRegistrationNonceUsed :execrows
 UPDATE registration_nonces
 SET used = TRUE
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
--- name: IncrementRegistrationNonceFailedAttempts :exec
+-- name: IncrementRegistrationNonceFailedAttempts :execrows
 UPDATE registration_nonces
 SET failed_attempts = failed_attempts + 1
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
 
--- name: LockoutRegistrationNonce :exec
+-- name: LockoutRegistrationNonce :execrows
 UPDATE registration_nonces
 SET used = TRUE, failed_attempts = 3
 WHERE id = $1 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP;
