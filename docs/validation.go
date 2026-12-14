@@ -105,7 +105,7 @@ func isCc(cp rune) bool {
 // Explicit list matches the JavaScript isCf() helper exactly and is derived
 // from Go src/unicode/tables.go (Unicode 14.0+ Cf ranges).
 func isCf(cp rune) bool {
-	return cp == 0x00AD ||        // Soft Hyphen
+	return cp == 0x00AD || // Soft Hyphen
 		// Arabic formatting (Unicode 14.0+ adds U+0890-U+0891)
 		(cp >= 0x0600 && cp <= 0x0605) || cp == 0x061C || cp == 0x06DD || cp == 0x070F ||
 		(cp >= 0x0890 && cp <= 0x0891) ||
@@ -117,11 +117,11 @@ func isCf(cp rune) bool {
 		cp == 0x110BD ||
 		cp == 0x110CD ||
 		// Common Cf characters
-		(cp >= 0x200B && cp <= 0x200F) ||   // Zero-width chars
-		(cp >= 0x202A && cp <= 0x202E) ||   // Directional formatting
-		(cp >= 0x2060 && cp <= 0x2064) ||   // Word joiner, invisible math
+		(cp >= 0x200B && cp <= 0x200F) || // Zero-width chars
+		(cp >= 0x202A && cp <= 0x202E) || // Directional formatting
+		(cp >= 0x2060 && cp <= 0x2064) || // Word joiner, invisible math
 		cp == 0x2066 || cp == 0x2067 || cp == 0x2068 || cp == 0x2069 ||
-		(cp >= 0x206A && cp <= 0x206F) ||   // Deprecated format characters (U+206A-U+206F)
+		(cp >= 0x206A && cp <= 0x206F) || // Deprecated format characters (U+206A-U+206F)
 		// BOM
 		cp == 0xFEFF ||
 		// Interlinear annotation anchors
@@ -154,7 +154,7 @@ func isForbiddenZeroWidthOrDirectional(r rune) bool {
 		r == 0x2066 || // Left-to-right isolate
 		r == 0x2067 || // Right-to-left isolate
 		r == 0x2068 || // First strong isolate
-		r == 0x2069    // Pop directional isolate
+		r == 0x2069 // Pop directional isolate
 }
 
 func main() {

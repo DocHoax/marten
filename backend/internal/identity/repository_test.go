@@ -187,8 +187,8 @@ func runMigrations(t *testing.T) {
 	if dirtyUp {
 		t.Fatalf("migration version is dirty after up")
 	}
-	if vUp < 2 {
-		t.Fatalf("expected migration version >= 2 after up, got %d", vUp)
+	if vUp != 2 {
+		t.Fatalf("expected migration version 2 after up, got %d", vUp)
 	}
 
 	// Confirm all 4 tables are fully restored
