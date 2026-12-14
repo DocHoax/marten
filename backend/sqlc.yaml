@@ -11,3 +11,9 @@ sql:
         emit_interface: true
         emit_exact_table_names: false
         emit_prepared_queries: false
+        sql_package: "pgx/v5"
+        overrides:
+          - db_type: uuid
+            go_type: string
+          - db_type: timestamptz
+            go_type: time.Time
