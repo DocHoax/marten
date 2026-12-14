@@ -546,6 +546,7 @@ func TestRepositoryIntegration(t *testing.T) {
 }
 
 // 8. PostgreSQL Concurrency Tests for Registration Nonces and Authentication Challenges
+// 8. PostgreSQL Concurrency Tests for Registration Nonces and Authentication Challenges
 func TestRepositoryConcurrency(t *testing.T) {
 	pool := getTestDB(t)
 	if pool == nil {
@@ -569,16 +570,21 @@ func TestRepositoryConcurrency(t *testing.T) {
 		t.Fatalf("failed to create concurrency nonce: %v", err)
 	}
 
-	// Concurrent race for locking and consuming the same registration nonce
+	// Concurrent race for locking and consuming the same registration nonce with readiness barrier
 	var wg sync.WaitGroup
 	workers := 10
 	successCount := 0
 	var mu sync.Mutex
+	readyChan := make(chan struct{}, workers)
+	startChan := make(chan struct{})
 
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			readyChan <- struct{}{}
+			<-startChan
+
 			tx, err := pool.Begin(ctx)
 			if err != nil {
 				return
@@ -605,6 +611,17 @@ func TestRepositoryConcurrency(t *testing.T) {
 		}()
 	}
 
+	// Wait for all workers to be ready with a bounded timeout
+	readyTimeout := time.After(5 * time.Second)
+	for i := 0; i < workers; i++ {
+		select {
+		case <-readyChan:
+		case <-readyTimeout:
+			t.Fatalf("timeout waiting for registration nonce concurrency workers to become ready")
+		}
+	}
+
+	close(startChan)
 	wg.Wait()
 
 	if successCount != 1 {
@@ -657,12 +674,14 @@ func TestChallengeConcurrency(t *testing.T) {
 	workers := 10
 	successCount := 0
 	var mu sync.Mutex
+	readyChan := make(chan struct{}, workers)
 	startChan := make(chan struct{})
 
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			readyChan <- struct{}{}
 			<-startChan
 
 			tx, err := pool.Begin(ctx)
@@ -687,6 +706,16 @@ func TestChallengeConcurrency(t *testing.T) {
 				mu.Unlock()
 			}
 		}()
+	}
+
+	// Wait for all workers to be ready with a bounded timeout
+	readyTimeout := time.After(5 * time.Second)
+	for i := 0; i < workers; i++ {
+		select {
+		case <-readyChan:
+		case <-readyTimeout:
+			t.Fatalf("timeout waiting for challenge concurrency workers to become ready")
+		}
 	}
 
 	close(startChan)
