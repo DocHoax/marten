@@ -358,11 +358,9 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 	pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
 
 	// A. Mutated registration domain separator verification failure test:
-	// Sign with correct payload, but try verifying with a signature over a mismatched domain separator.
 	validRegPayload, _ := SerializeRegistrationPayload(fixedNonce, pubKey, displayName)
 	regSig := ed25519.Sign(privKey, validRegPayload)
 
-	// Construct a payload with a mutated domain separator ("marten-register-vX")
 	mutatedDomainRegHex := "12" +
 		"6d617274656e2d72656769737465722d7658" + // 'vX' instead of 'v1'
 		fixedNonceHex +
@@ -371,31 +369,47 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		"416c696365"
 	mutatedDomainRegBytes, _ := hex.DecodeString(mutatedDomainRegHex)
 
-	// Verify that regSig (signed over validRegPayload) does NOT verify against the mutated payload
 	if ed25519.Verify(pubKey, mutatedDomainRegBytes, regSig) {
 		t.Errorf("security flaw: signature verified successfully against payload with mutated registration domain separator")
 	}
 
-	// B. Authentication domain-separation verification test:
-	// Sign over an authentication payload, and attempt to verify it using VerifyAuthSignature with a corrupted auth domain separator.
+	// B. Authentication domain-separation verification test exercising VerifyAuthSignature:
+	// 1. Generate valid signature for canonical auth payload
 	validAuthPayload, _ := SerializeAuthPayload(fixedNonce, pubKey)
 	authSig := ed25519.Sign(privKey, validAuthPayload)
 
-	// Build a malformed auth payload manually with an incorrect domain separator
-	mutatedAuthPayload := append([]byte(nil), validAuthPayload...)
-	copy(mutatedAuthPayload[32:46], []byte("marten-auth-vX")) // corrupt domain
+	// Confirm VerifyAuthSignature accepts valid auth signature
+	validAuth, err := VerifyAuthSignature(pubKey, fixedNonce, authSig)
+	if err != nil || !validAuth {
+		t.Errorf("VerifyAuthSignature failed on valid auth signature: err=%v, valid=%v", err, validAuth)
+	}
 
-	if ed25519.Verify(pubKey, mutatedAuthPayload, authSig) {
-		t.Errorf("security flaw: signature verified successfully against payload with mutated authentication domain separator")
+	// 2. Construct a payload with a mutated authentication domain separator ("marten-auth-vX")
+	// and sign that mutated payload.
+	var mutatedAuthBuf bytes.Buffer
+	mutatedAuthBuf.Write(fixedNonce)
+	mutatedAuthBuf.Write([]byte("marten-auth-vX")) // mutated domain
+	mutatedAuthBuf.Write(pubKey)
+	mutatedAuthPayload := mutatedAuthBuf.Bytes()
+	mutatedAuthSig := ed25519.Sign(privKey, mutatedAuthPayload)
+
+	// VerifyAuthSignature takes (pubKey, challenge, signature). It reconstructs the canonical payload
+	// using the official "marten-auth-v1" domain separator. Therefore, even though mutatedAuthSig was signed
+	// over the mutated payload, VerifyAuthSignature must reject it when verifying against canonical challenge/pubKey.
+	validMutatedAuth, err := VerifyAuthSignature(pubKey, fixedNonce, mutatedAuthSig)
+	if err != nil {
+		// Error or false verification are both acceptable rejections, but let's ensure it did not verify successfully as true.
+	}
+	if validMutatedAuth {
+		t.Errorf("security flaw: VerifyAuthSignature accepted signature produced over mutated authentication domain separator")
 	}
 
 	// C. Field-ordering test:
-	// Reorder fields (e.g., placing public key before nonce) and prove signature verification fails.
 	var reorderedBuffer bytes.Buffer
 	reorderedBuffer.WriteByte(18)
 	reorderedBuffer.Write([]byte("marten-register-v1"))
-	reorderedBuffer.Write(pubKey)     // public key first (incorrect order)
-	reorderedBuffer.Write(fixedNonce) // nonce second
+	reorderedBuffer.Write(pubKey)
+	reorderedBuffer.Write(fixedNonce)
 	reorderedBuffer.Write([]byte{0x00, 0x05})
 	reorderedBuffer.Write([]byte("Alice"))
 	reorderedPayload := reorderedBuffer.Bytes()
@@ -404,19 +418,45 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		t.Errorf("security flaw: signature verified successfully against reordered payload")
 	}
 
-	// D. Independent length encoding verification test:
-	// Verify that serializing a display name with an incorrect length prefix or verifying against a mismatched length encoding fails.
-	payloadAlice6, err := SerializeRegistrationPayload(fixedNonce, pubKey, "Alice2")
+	// D. Independent length encoding verification test for "Alice2":
+	// Expected hexadecimal golden payload for registration with display name "Alice2":
+	// - Domain length prefix: 18 -> "12"
+	// - Domain separator: "marten-register-v1" -> hex "6d617274656e2d72656769737465722d7631"
+	// - Nonce: fixedNonceHex (32 bytes)
+	// - Public key: fixedPubKeyHex (32 bytes)
+	// - Display name length (uint16 big endian): 6 -> "0006"
+	// - Display name ("Alice2"): hex "416c69636532"
+	expectedAlice2Hex := "12" +
+		"6d617274656e2d72656769737465722d7631" +
+		fixedNonceHex +
+		fixedPubKeyHex +
+		"0006" +
+		"416c69636532"
+
+	expectedAlice2Bytes, _ := hex.DecodeString(expectedAlice2Hex)
+
+	payloadAlice6, err := SerializeRegistrationPayload(fixedNonce, fixedPubKey, "Alice2")
 	if err != nil {
 		t.Fatalf("failed to serialize Alice2: %v", err)
 	}
-	if len(payloadAlice6) < 85 {
-		t.Fatalf("payloadAlice6 too short")
+
+	// Assert complete payload byte-for-byte against independent expected hex for Alice2
+	if !bytes.Equal(payloadAlice6, expectedAlice2Bytes) {
+		t.Errorf("Alice2 payload golden mismatch:\ngot:  %x\nwant: %x", payloadAlice6, expectedAlice2Bytes)
 	}
+
+	// Assert exact expected payload length (1 + 18 + 32 + 32 + 2 + 6 = 91 bytes)
+	if len(payloadAlice6) != 91 {
+		t.Errorf("expected Alice2 payload length 91, got %d", len(payloadAlice6))
+	}
+
+	// Assert exact 0x0006 big-endian length bytes
 	extractedLen := payloadAlice6[83:85]
 	if extractedLen[0] != 0x00 || extractedLen[1] != 0x06 {
 		t.Errorf("expected big-endian length 0x0006 for 'Alice2', got %x", extractedLen)
 	}
+
+	// Assert it does not equal the 5-byte "Alice" expected registration bytes
 	if bytes.Equal(payloadAlice6, expectedRegBytes) {
 		t.Errorf("length encoding test failed: 'Alice2' payload matched 'Alice' expected bytes")
 	}
