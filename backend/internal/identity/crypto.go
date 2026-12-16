@@ -33,14 +33,14 @@ const (
 // 1. Public-Key and Signature Validation & Constant-Time Utilities
 // ---------------------------------------------------------------------------
 
-// ValidatePublicKey verifies that the provided public key slice is exactly 32 bytes
-// and represents a valid Ed25519 public key according to standard library curve rules.
+// ValidatePublicKey verifies that the provided public key slice is exactly 32 bytes.
+// Note: This validates length and structural slice bounds only; mathematical curve point
+// validation (such as ensuring the point is on the Ed25519 curve and of prime order) is handled
+// during standard library ed25519.Verify operations.
 func ValidatePublicKey(pubKey []byte) error {
 	if len(pubKey) != PublicKeySize {
 		return fmt.Errorf("invalid public key length: got %d bytes, expected %d", len(pubKey), PublicKeySize)
 	}
-	// ed25519.PublicKey in Go standard library is a 32-byte slice.
-	// We can wrap or verify if needed; ed25519.Verify handles 32-byte keys.
 	return nil
 }
 
@@ -179,9 +179,17 @@ func VerifyAuthSignature(pubKey []byte, challenge []byte, signature []byte) (boo
 // GenerateNonce generates a cryptographically secure 32-byte nonce or challenge using crypto/rand.
 // Returns an error if entropy generation fails.
 func GenerateNonce() ([]byte, error) {
+	return generateNonceFromReader(rand.Reader)
+}
+
+// generateNonceFromReader is an internal helper that generates a 32-byte nonce using the provided io.Reader.
+func generateNonceFromReader(r io.Reader) ([]byte, error) {
+	if r == nil {
+		return nil, errors.New("entropy reader cannot be nil")
+	}
 	nonce := make([]byte, NonceSize)
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, fmt.Errorf("failed to generate secure random bytes: %w", err)
+	if _, err := io.ReadFull(r, nonce); err != nil {
+		return nil, fmt.Errorf("failed to read 32 random bytes from entropy source: %w", err)
 	}
 	return nonce, nil
 }
