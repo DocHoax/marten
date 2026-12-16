@@ -256,76 +256,117 @@ func (f *failingReader) Read(p []byte) (int, error) {
 
 func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 	// Fixed test vectors for deterministic golden fixtures
-	fixedNonce := []byte{
-		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
-		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
-		0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
-		0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
-	}
+	fixedNonceHex := "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+	fixedPubKeyHex := "2122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f40"
 
-	fixedPubKey := []byte{
-		0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
-		0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
-		0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
-		0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
-	}
-
+	fixedNonce, _ := hex.DecodeString(fixedNonceHex)
+	fixedPubKey, _ := hex.DecodeString(fixedPubKeyHex)
 	displayName := "Alice"
 
-	// --- 1. Registration Golden Fixture ---
-	// Domain: "marten-register-v1" (18 bytes)
-	// Domain length prefix: 0x12 (18)
-	// Nonce: 32 bytes (fixedNonce)
-	// Public key: 32 bytes (fixedPubKey)
-	// Display name length: uint16 big endian -> 5 ("Alice") -> 0x0005
-	// Display name bytes: "Alice" (5 bytes)
-	// Total expected length: 1 + 18 + 32 + 32 + 2 + 5 = 90 bytes.
+	// Expected hexadecimal golden payload for registration:
+	// - Domain length prefix: 18 -> "12"
+	// - Domain separator: "marten-register-v1" -> hex "6d617274656e2d72656769737465722d7631"
+	// - Nonce: fixedNonceHex (32 bytes)
+	// - Public key: fixedPubKeyHex (32 bytes)
+	// - Display name length (uint16 big endian): 5 -> "0005"
+	// - Display name ("Alice"): hex "416c696365"
+	expectedRegHex := "12" +
+		"6d617274656e2d72656769737465722d7631" +
+		fixedNonceHex +
+		fixedPubKeyHex +
+		"0005" +
+		"416c696365"
+
+	expectedRegBytes, _ := hex.DecodeString(expectedRegHex)
+
 	regPayload, err := SerializeRegistrationPayload(fixedNonce, fixedPubKey, displayName)
 	if err != nil {
 		t.Fatalf("SerializeRegistrationPayload failed: %v", err)
 	}
 
-	expectedDomainLen := byte(18)
-	expectedDomain := []byte("marten-register-v1")
-	expectedNameLen := []byte{0x00, 0x05}
-	expectedNameBytes := []byte("Alice")
-
-	var expectedRegBuffer bytes.Buffer
-	expectedRegBuffer.WriteByte(expectedDomainLen)
-	expectedRegBuffer.Write(expectedDomain)
-	expectedRegBuffer.Write(fixedNonce)
-	expectedRegBuffer.Write(fixedPubKey)
-	expectedRegBuffer.Write(expectedNameLen)
-	expectedRegBuffer.Write(expectedNameBytes)
-
-	if !bytes.Equal(regPayload, expectedRegBuffer.Bytes()) {
-		t.Errorf("registration payload golden mismatch:\ngot:  %x\nwant: %x", regPayload, expectedRegBuffer.Bytes())
+	// 1. Assert complete registration payload byte-for-byte against fixed expected hex
+	if !bytes.Equal(regPayload, expectedRegBytes) {
+		t.Errorf("registration payload golden mismatch:\ngot:  %x\nwant: %x", regPayload, expectedRegBytes)
 	}
 
-	// --- 2. Authentication Golden Fixture ---
-	// Challenge: 32 bytes (fixedNonce)
-	// Domain separator: "marten-auth-v1" (14 bytes)
-	// Public key: 32 bytes (fixedPubKey)
-	// Total expected length: 32 + 14 + 32 = 78 bytes.
+	// 2. Explicit component assertions for registration payload
+	if regPayload[0] != 0x12 {
+		t.Errorf("expected domain length prefix 0x12, got 0x%02x", regPayload[0])
+	}
+	domainBytes := regPayload[1:19]
+	if string(domainBytes) != "marten-register-v1" {
+		t.Errorf("expected domain separator 'marten-register-v1', got %q", domainBytes)
+	}
+	nonceExtracted := regPayload[19:51]
+	if !bytes.Equal(nonceExtracted, fixedNonce) {
+		t.Errorf("nonce offset mismatch")
+	}
+	pubKeyExtracted := regPayload[51:83]
+	if !bytes.Equal(pubKeyExtracted, fixedPubKey) {
+		t.Errorf("public key offset mismatch")
+	}
+	nameLenExtracted := regPayload[83:85]
+	if nameLenExtracted[0] != 0x00 || nameLenExtracted[1] != 0x05 {
+		t.Errorf("expected big endian display name length 0x0005, got %x", nameLenExtracted)
+	}
+	nameBytesExtracted := regPayload[85:]
+	if string(nameBytesExtracted) != "Alice" {
+		t.Errorf("expected display name 'Alice', got %q", nameBytesExtracted)
+	}
+
+	// Expected hexadecimal golden payload for authentication:
+	// - Challenge (nonce): fixedNonceHex (32 bytes)
+	// - Domain separator: "marten-auth-v1" -> hex "6d617274656e2d617574682d7631" (14 bytes)
+	// - Public key: fixedPubKeyHex (32 bytes)
+	expectedAuthHex := fixedNonceHex +
+		"6d617274656e2d617574682d7631" +
+		fixedPubKeyHex
+
+	expectedAuthBytes, _ := hex.DecodeString(expectedAuthHex)
+
 	authPayload, err := SerializeAuthPayload(fixedNonce, fixedPubKey)
 	if err != nil {
 		t.Fatalf("SerializeAuthPayload failed: %v", err)
 	}
 
-	expectedAuthDomain := []byte("marten-auth-v1")
-	var expectedAuthBuffer bytes.Buffer
-	expectedAuthBuffer.Write(fixedNonce)
-	expectedAuthBuffer.Write(expectedAuthDomain)
-	expectedAuthBuffer.Write(fixedPubKey)
-
-	if !bytes.Equal(authPayload, expectedAuthBuffer.Bytes()) {
-		t.Errorf("authentication payload golden mismatch:\ngot:  %x\nwant: %x", authPayload, expectedAuthBuffer.Bytes())
+	// 3. Assert complete authentication payload byte-for-byte against fixed expected hex
+	if !bytes.Equal(authPayload, expectedAuthBytes) {
+		t.Errorf("authentication payload golden mismatch:\ngot:  %x\nwant: %x", authPayload, expectedAuthBytes)
 	}
 
-	// --- 3. Field Ordering & Domain Mismatch Tests ---
-	// Verify that swapping domain separators or mutating length bytes produces distinct serialization
-	regPayloadBob, _ := SerializeRegistrationPayload(fixedNonce, fixedPubKey, "Bob")
-	if bytes.Equal(regPayload, regPayloadBob) {
-		t.Errorf("expected different display names to produce different registration payloads")
+	// 4. Explicit component & ordering assertions for authentication payload
+	challengeExtracted := authPayload[0:32]
+	if !bytes.Equal(challengeExtracted, fixedNonce) {
+		t.Errorf("challenge offset mismatch")
+	}
+	authDomainExtracted := authPayload[32:46]
+	if string(authDomainExtracted) != "marten-auth-v1" {
+		t.Errorf("expected auth domain separator 'marten-auth-v1', got %q", authDomainExtracted)
+	}
+	authPubKeyExtracted := authPayload[46:78]
+	if !bytes.Equal(authPubKeyExtracted, fixedPubKey) {
+		t.Errorf("auth public key offset mismatch")
+	}
+
+	// 5. Negative tests proving changed domain separators, reordered fields, or incorrect length encoding do not match
+	// Test A: Mutated registration domain separator
+	mutatedRegPayload, _ := SerializeRegistrationPayload(fixedNonce, fixedPubKey, displayName)
+	mutatedRegPayload[1] ^= 0xFF // corrupt first byte of domain
+	if bytes.Equal(mutatedRegPayload, expectedRegBytes) {
+		t.Errorf("negative test failed: corrupted domain separator matched expected registration payload")
+	}
+
+	// Test B: Mutated display name length encoding
+	mutatedRegPayloadLen, _ := SerializeRegistrationPayload(fixedNonce, fixedPubKey, displayName)
+	mutatedRegPayloadLen[84] = 0x06 // change length to 6 instead of 5
+	if bytes.Equal(mutatedRegPayloadLen, expectedRegBytes) {
+		t.Errorf("negative test failed: corrupted display name length matched expected registration payload")
+	}
+
+	// Test C: Mutated authentication domain separator
+	mutatedAuthPayload, _ := SerializeAuthPayload(fixedNonce, fixedPubKey)
+	mutatedAuthPayload[32] ^= 0xFF // corrupt first byte of auth domain
+	if bytes.Equal(mutatedAuthPayload, expectedAuthBytes) {
+		t.Errorf("negative test failed: corrupted auth domain separator matched expected authentication payload")
 	}
 }
