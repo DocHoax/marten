@@ -289,7 +289,10 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		t.Errorf("registration payload golden mismatch:\ngot:  %x\nwant: %x", regPayload, expectedRegBytes)
 	}
 
-	// 2. Explicit component assertions for registration payload
+	// 2. Explicit component assertions for registration payload (with safe length checks)
+	if len(regPayload) < 85 {
+		t.Fatalf("registration payload too short: got %d bytes", len(regPayload))
+	}
 	if regPayload[0] != 0x12 {
 		t.Errorf("expected domain length prefix 0x12, got 0x%02x", regPayload[0])
 	}
@@ -334,7 +337,10 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		t.Errorf("authentication payload golden mismatch:\ngot:  %x\nwant: %x", authPayload, expectedAuthBytes)
 	}
 
-	// 4. Explicit component & ordering assertions for authentication payload
+	// 4. Explicit component & ordering assertions for authentication payload (with safe length checks)
+	if len(authPayload) < 78 {
+		t.Fatalf("auth payload too short: got %d bytes", len(authPayload))
+	}
 	challengeExtracted := authPayload[0:32]
 	if !bytes.Equal(challengeExtracted, fixedNonce) {
 		t.Errorf("challenge offset mismatch")
@@ -348,25 +354,70 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		t.Errorf("auth public key offset mismatch")
 	}
 
-	// 5. Negative tests proving changed domain separators, reordered fields, or incorrect length encoding do not match
-	// Test A: Mutated registration domain separator
-	mutatedRegPayload, _ := SerializeRegistrationPayload(fixedNonce, fixedPubKey, displayName)
-	mutatedRegPayload[1] ^= 0xFF // corrupt first byte of domain
-	if bytes.Equal(mutatedRegPayload, expectedRegBytes) {
-		t.Errorf("negative test failed: corrupted domain separator matched expected registration payload")
+	// 5. Meaningful behavioral and signature-verification negative tests
+	pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
+
+	// A. Mutated registration domain separator verification failure test:
+	// Sign with correct payload, but try verifying with a signature over a mismatched domain separator.
+	validRegPayload, _ := SerializeRegistrationPayload(fixedNonce, pubKey, displayName)
+	regSig := ed25519.Sign(privKey, validRegPayload)
+
+	// Construct a payload with a mutated domain separator ("marten-register-vX")
+	mutatedDomainRegHex := "12" +
+		"6d617274656e2d72656769737465722d7658" + // 'vX' instead of 'v1'
+		fixedNonceHex +
+		hex.EncodeToString(pubKey) +
+		"0005" +
+		"416c696365"
+	mutatedDomainRegBytes, _ := hex.DecodeString(mutatedDomainRegHex)
+
+	// Verify that regSig (signed over validRegPayload) does NOT verify against the mutated payload
+	if ed25519.Verify(pubKey, mutatedDomainRegBytes, regSig) {
+		t.Errorf("security flaw: signature verified successfully against payload with mutated registration domain separator")
 	}
 
-	// Test B: Mutated display name length encoding
-	mutatedRegPayloadLen, _ := SerializeRegistrationPayload(fixedNonce, fixedPubKey, displayName)
-	mutatedRegPayloadLen[84] = 0x06 // change length to 6 instead of 5
-	if bytes.Equal(mutatedRegPayloadLen, expectedRegBytes) {
-		t.Errorf("negative test failed: corrupted display name length matched expected registration payload")
+	// B. Authentication domain-separation verification test:
+	// Sign over an authentication payload, and attempt to verify it using VerifyAuthSignature with a corrupted auth domain separator.
+	validAuthPayload, _ := SerializeAuthPayload(fixedNonce, pubKey)
+	authSig := ed25519.Sign(privKey, validAuthPayload)
+
+	// Build a malformed auth payload manually with an incorrect domain separator
+	mutatedAuthPayload := append([]byte(nil), validAuthPayload...)
+	copy(mutatedAuthPayload[32:46], []byte("marten-auth-vX")) // corrupt domain
+
+	if ed25519.Verify(pubKey, mutatedAuthPayload, authSig) {
+		t.Errorf("security flaw: signature verified successfully against payload with mutated authentication domain separator")
 	}
 
-	// Test C: Mutated authentication domain separator
-	mutatedAuthPayload, _ := SerializeAuthPayload(fixedNonce, fixedPubKey)
-	mutatedAuthPayload[32] ^= 0xFF // corrupt first byte of auth domain
-	if bytes.Equal(mutatedAuthPayload, expectedAuthBytes) {
-		t.Errorf("negative test failed: corrupted auth domain separator matched expected authentication payload")
+	// C. Field-ordering test:
+	// Reorder fields (e.g., placing public key before nonce) and prove signature verification fails.
+	var reorderedBuffer bytes.Buffer
+	reorderedBuffer.WriteByte(18)
+	reorderedBuffer.Write([]byte("marten-register-v1"))
+	reorderedBuffer.Write(pubKey)     // public key first (incorrect order)
+	reorderedBuffer.Write(fixedNonce) // nonce second
+	reorderedBuffer.Write([]byte{0x00, 0x05})
+	reorderedBuffer.Write([]byte("Alice"))
+	reorderedPayload := reorderedBuffer.Bytes()
+
+	if ed25519.Verify(pubKey, reorderedPayload, regSig) {
+		t.Errorf("security flaw: signature verified successfully against reordered payload")
+	}
+
+	// D. Independent length encoding verification test:
+	// Verify that serializing a display name with an incorrect length prefix or verifying against a mismatched length encoding fails.
+	payloadAlice6, err := SerializeRegistrationPayload(fixedNonce, pubKey, "Alice2")
+	if err != nil {
+		t.Fatalf("failed to serialize Alice2: %v", err)
+	}
+	if len(payloadAlice6) < 85 {
+		t.Fatalf("payloadAlice6 too short")
+	}
+	extractedLen := payloadAlice6[83:85]
+	if extractedLen[0] != 0x00 || extractedLen[1] != 0x06 {
+		t.Errorf("expected big-endian length 0x0006 for 'Alice2', got %x", extractedLen)
+	}
+	if bytes.Equal(payloadAlice6, expectedRegBytes) {
+		t.Errorf("length encoding test failed: 'Alice2' payload matched 'Alice' expected bytes")
 	}
 }
