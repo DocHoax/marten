@@ -380,8 +380,11 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 
 	// Confirm VerifyAuthSignature accepts valid auth signature
 	validAuth, err := VerifyAuthSignature(pubKey, fixedNonce, authSig)
-	if err != nil || !validAuth {
-		t.Errorf("VerifyAuthSignature failed on valid auth signature: err=%v, valid=%v", err, validAuth)
+	if err != nil {
+		t.Fatalf("unexpected error from VerifyAuthSignature on valid auth signature: %v", err)
+	}
+	if !validAuth {
+		t.Errorf("VerifyAuthSignature rejected valid auth signature")
 	}
 
 	// 2. Construct a payload with a mutated authentication domain separator ("marten-auth-vX")
@@ -398,7 +401,7 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 	// over the mutated payload, VerifyAuthSignature must reject it when verifying against canonical challenge/pubKey.
 	validMutatedAuth, err := VerifyAuthSignature(pubKey, fixedNonce, mutatedAuthSig)
 	if err != nil {
-		// Error or false verification are both acceptable rejections, but let's ensure it did not verify successfully as true.
+		t.Fatalf("unexpected error when verifying mutated auth signature: %v", err)
 	}
 	if validMutatedAuth {
 		t.Errorf("security flaw: VerifyAuthSignature accepted signature produced over mutated authentication domain separator")
@@ -419,13 +422,6 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 	}
 
 	// D. Independent length encoding verification test for "Alice2":
-	// Expected hexadecimal golden payload for registration with display name "Alice2":
-	// - Domain length prefix: 18 -> "12"
-	// - Domain separator: "marten-register-v1" -> hex "6d617274656e2d72656769737465722d7631"
-	// - Nonce: fixedNonceHex (32 bytes)
-	// - Public key: fixedPubKeyHex (32 bytes)
-	// - Display name length (uint16 big endian): 6 -> "0006"
-	// - Display name ("Alice2"): hex "416c69636532"
 	expectedAlice2Hex := "12" +
 		"6d617274656e2d72656769737465722d7631" +
 		fixedNonceHex +
@@ -445,9 +441,9 @@ func TestCanonicalSerializationGoldenFixtures(t *testing.T) {
 		t.Errorf("Alice2 payload golden mismatch:\ngot:  %x\nwant: %x", payloadAlice6, expectedAlice2Bytes)
 	}
 
-	// Assert exact expected payload length (1 + 18 + 32 + 32 + 2 + 6 = 91 bytes)
+	// Assert exact expected payload length (1 + 18 + 32 + 32 + 2 + 6 = 91 bytes) via t.Fatalf
 	if len(payloadAlice6) != 91 {
-		t.Errorf("expected Alice2 payload length 91, got %d", len(payloadAlice6))
+		t.Fatalf("expected Alice2 payload length 91, got %d", len(payloadAlice6))
 	}
 
 	// Assert exact 0x0006 big-endian length bytes
