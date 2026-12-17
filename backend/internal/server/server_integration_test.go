@@ -57,7 +57,10 @@ func runMigrations(t *testing.T) {
 	}
 	m, err := migrate.New("file://../../migrations", dbURL)
 	if err != nil {
-		t.Fatalf("failed to create migrate: %v", err)
+		m, err = migrate.New("file://migrations", dbURL)
+		if err != nil {
+			t.Fatalf("failed to create migrate: %v", err)
+		}
 	}
 	_ = m.Down()
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {

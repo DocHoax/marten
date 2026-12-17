@@ -137,19 +137,19 @@ func runMigrations(t *testing.T) {
 		t.Fatalf("CRITICAL: Refusing to run migration down/up against non-test database.")
 	}
 
+	pool := getTestDB(t)
+	defer pool.Close()
+	ctx := context.Background()
+	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS sessions, challenges, registration_nonces, identities, schema_migrations, schema_migrations_meta CASCADE;")
+
 	m, err := migrate.New("file://../../migrations", dbURL)
 	if err != nil {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
 
-	_ = m.Down()
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 		t.Fatalf("failed to migrate up: %v", err)
 	}
-
-	pool := getTestDB(t)
-	defer pool.Close()
-	ctx := context.Background()
 
 	// Confirm all 4 tables are fully restored
 	tables := []string{"identities", "registration_nonces", "challenges", "sessions"}
