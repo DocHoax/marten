@@ -1,0 +1,173 @@
+package auth
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DocHoax/marten/backend/internal/database"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func getAuthTestDB(t *testing.T) *pgxpool.Pool {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	}
+
+	if !isAuthTestDatabase(dbURL) {
+		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to the dedicated test database 'marten_test'.")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	pool, err := database.NewPool(ctx, dbURL)
+	if err != nil {
+		if os.Getenv("CI") == "true" {
+			t.Fatalf("CRITICAL: database connection failed in CI: %v", err)
+		}
+		t.Skipf("Skipping database test: postgres not available: %v", err)
+	}
+	return pool
+}
+
+func isAuthTestDatabase(rawURL string) bool {
+	return strings.Contains(rawURL, "marten_test") && (strings.Contains(rawURL, "localhost") || strings.Contains(rawURL, "127.0.0.1"))
+}
+
+func insertMockIdentity(ctx context.Context, t *testing.T, pool *pgxpool.Pool, identityID string) {
+	pubKey := make([]byte, 32)
+	_, _ = rand.Read(pubKey)
+	_, err := pool.Exec(ctx, `INSERT INTO identities (id, public_key, display_name) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`,
+		identityID, pubKey, "Test User")
+	if err != nil {
+		t.Fatalf("failed to insert mock identity: %v", err)
+	}
+}
+
+func TestSessionService_ValidateTokenSuccess(t *testing.T) {
+	pool := getAuthTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	svc := NewSessionService(pool)
+	ctx := context.Background()
+
+	identityID := "11111111-1111-1111-1111-111111111111"
+	insertMockIdentity(ctx, t, pool, identityID)
+
+	tokenBytes := make([]byte, 32)
+	_, _ = rand.Read(tokenBytes)
+	rawToken := hex.EncodeToString(tokenBytes)
+	tokenHash := sha256.Sum256(tokenBytes)
+
+	expiresAt := time.Now().Add(24 * time.Hour)
+
+	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES (gen_random_uuid(), $1, $2, CURRENT_TIMESTAMP, $3)`,
+		identityID, tokenHash[:], expiresAt)
+	if err != nil {
+		t.Fatalf("failed to insert session: %v", err)
+	}
+
+	result, err := svc.ValidateToken(ctx, rawToken)
+	if err != nil {
+		t.Fatalf("failed to validate token: %v", err)
+	}
+	if result == nil {
+		t.Fatalf("expected non-nil result")
+	}
+	if result.IdentityID != identityID {
+		t.Errorf("expected identity ID %s, got %s", identityID, result.IdentityID)
+	}
+}
+
+func TestSessionService_ValidateTokenUnknownSession(t *testing.T) {
+	pool := getAuthTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	svc := NewSessionService(pool)
+	ctx := context.Background()
+
+	unknownBytes := make([]byte, 32)
+	_, _ = rand.Read(unknownBytes)
+	result, err := svc.ValidateToken(ctx, hex.EncodeToString(unknownBytes))
+	if err == nil || result != nil {
+		t.Errorf("expected error for unknown session")
+	}
+}
+
+func TestSessionService_RevokeSessionOwnIdentity(t *testing.T) {
+	pool := getAuthTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	svc := NewSessionService(pool)
+	ctx := context.Background()
+
+	identityID := "22222222-2222-2222-2222-222222222222"
+	insertMockIdentity(ctx, t, pool, identityID)
+
+	tokenBytes := make([]byte, 32)
+	_, _ = rand.Read(tokenBytes)
+	tokenHash := sha256.Sum256(tokenBytes)
+
+	sessionID := "00000000-0000-0000-0000-000000000003"
+	expiresAt := time.Now().Add(24 * time.Hour)
+
+	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4) ON CONFLICT (id) DO NOTHING`,
+		sessionID, identityID, tokenHash[:], expiresAt)
+	if err != nil {
+		t.Fatalf("failed to insert session: %v", err)
+	}
+
+	err = svc.RevokeSession(ctx, sessionID, identityID)
+	if err != nil {
+		t.Fatalf("failed to revoke session: %v", err)
+	}
+}
+
+func TestSessionService_RevokeSessionOtherIdentity(t *testing.T) {
+	pool := getAuthTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+
+	svc := NewSessionService(pool)
+	ctx := context.Background()
+
+	identityID1 := "33333333-3333-3333-3333-333333333333"
+	identityID2 := "44444444-4444-4444-4444-444444444444"
+	insertMockIdentity(ctx, t, pool, identityID1)
+	insertMockIdentity(ctx, t, pool, identityID2)
+
+	tokenBytes := make([]byte, 32)
+	_, _ = rand.Read(tokenBytes)
+	tokenHash := sha256.Sum256(tokenBytes)
+
+	sessionID := "00000000-0000-0000-0000-000000000005"
+	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4) ON CONFLICT (id) DO NOTHING`,
+		sessionID, identityID1, tokenHash[:], time.Now().Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("failed to insert session: %v", err)
+	}
+
+	// Try to revoke as identity 2
+	err = svc.RevokeSession(ctx, sessionID, identityID2)
+	if err == nil {
+		t.Errorf("expected error when revoking another identity's session")
+	}
+}
