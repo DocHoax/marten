@@ -89,9 +89,10 @@ func (s *Server) routes() {
 		r.Post("/api/v1/auth/session", identityHandlers.CreateSessionHandler())
 	})
 
-	// Session management routes (require authentication).
+	// Session management routes (require authentication + origin validation).
 	s.router.Group(func(r chi.Router) {
 		r.Use(auth.NewSessionMiddleware(s.session, s.logger).Handler)
+		r.Use(originValidator.Handler)
 		r.Get("/api/v1/auth/session", s.handleGetSession)
 		r.Delete("/api/v1/auth/session", s.handleDeleteSession)
 		r.Delete("/api/v1/auth/sessions/{id}", s.handleDeleteSessionByID)
