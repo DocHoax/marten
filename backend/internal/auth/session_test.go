@@ -5,19 +5,32 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/DocHoax/marten/backend/internal/database"
+	"github.com/golang-migrate/migrate/v4"
+	_ "github.com/golang-migrate/migrate/v4/database/postgres"
+	_ "github.com/golang-migrate/migrate/v4/source/file"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+var migrationOnce sync.Once
 
 func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
+		}
 	}
 
 	if !isAuthTestDatabase(dbURL) {
@@ -38,7 +51,51 @@ func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 }
 
 func isAuthTestDatabase(rawURL string) bool {
-	return strings.Contains(rawURL, "marten_test") && (strings.Contains(rawURL, "localhost") || strings.Contains(rawURL, "127.0.0.1"))
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return false
+	}
+	host := u.Hostname()
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return false
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	return dbName == "marten_test"
+}
+
+func runMigrations(t *testing.T) {
+	migrationOnce.Do(func() {
+		dbURL := os.Getenv("DATABASE_URL")
+		if dbURL == "" {
+			dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+		} else {
+			u, err := url.Parse(dbURL)
+			if err == nil && u.User == nil {
+				u.User = url.UserPassword("marten", "marten_dev_password")
+				dbURL = u.String()
+			}
+		}
+
+		m, err := migrate.New("file://../../migrations", dbURL)
+		if err != nil {
+			m, err = migrate.New("file://migrations", dbURL)
+			if err != nil {
+				t.Fatalf("failed to create migrate: %v", err)
+			}
+		}
+		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
+			if strings.Contains(err.Error(), "dirty") {
+				v, _, _ := m.Version()
+				_ = m.Force(int(v))
+				_ = m.Up()
+			} else {
+				t.Fatalf("failed to migrate up: %v", err)
+			}
+		}
+	})
 }
 
 func insertMockIdentity(ctx context.Context, t *testing.T, pool *pgxpool.Pool, identityID string) {
@@ -57,6 +114,7 @@ func TestSessionService_ValidateTokenSuccess(t *testing.T) {
 		return
 	}
 	defer pool.Close()
+	runMigrations(t)
 
 	svc := NewSessionService(pool)
 	ctx := context.Background()
@@ -95,6 +153,7 @@ func TestSessionService_ValidateTokenUnknownSession(t *testing.T) {
 		return
 	}
 	defer pool.Close()
+	runMigrations(t)
 
 	svc := NewSessionService(pool)
 	ctx := context.Background()
@@ -113,6 +172,7 @@ func TestSessionService_RevokeSessionOwnIdentity(t *testing.T) {
 		return
 	}
 	defer pool.Close()
+	runMigrations(t)
 
 	svc := NewSessionService(pool)
 	ctx := context.Background()
@@ -145,6 +205,7 @@ func TestSessionService_RevokeSessionOtherIdentity(t *testing.T) {
 		return
 	}
 	defer pool.Close()
+	runMigrations(t)
 
 	svc := NewSessionService(pool)
 	ctx := context.Background()
