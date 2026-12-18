@@ -61,24 +61,23 @@ func (s *Service) RegisterIdentity(ctx context.Context, publicKey []byte, displa
 		return nil, err
 	}
 
+	if nonceID == "" {
+		return nil, errors.New("nonce ID is required")
+	}
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
-	// Lock the registration nonce row for this public key.
-	lockedNonce, err := s.repository().LockRegistrationNonce(ctx, tx, publicKey)
+	// Lock the exact registration nonce by ID and public key.
+	lockedNonce, err := s.repository().LockRegistrationNonceById(ctx, tx, nonceID, publicKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to lock registration nonce: %w", err)
 	}
 	if lockedNonce == nil {
 		return nil, errors.New("invalid or expired registration nonce")
-	}
-
-	// Verify the nonce belongs to this public key.
-	if !ConstantTimeCompareBytes(lockedNonce.PublicKey, publicKey) {
-		return nil, errors.New("nonce is bound to a different public key")
 	}
 
 	// Verify the Ed25519 signature over the canonical registration payload.

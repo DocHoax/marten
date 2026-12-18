@@ -8,6 +8,7 @@ import (
 
 	"github.com/DocHoax/marten/backend/generated"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -129,6 +130,23 @@ func (r *Repository) LockRegistrationNonce(ctx context.Context, tx pgx.Tx, publi
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to lock registration nonce: %w", err)
+	}
+	return &res, nil
+}
+
+func (r *Repository) LockRegistrationNonceById(ctx context.Context, tx pgx.Tx, id string, publicKey []byte) (*RegistrationNonce, error) {
+	if len(publicKey) != 32 {
+		return nil, errors.New("public key must be exactly 32 bytes")
+	}
+	res, err := r.txQueries(tx).LockRegistrationNonceById(ctx, generated.LockRegistrationNonceByIdParams{
+		ID:        id,
+		PublicKey: publicKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock registration nonce by id: %w", err)
 	}
 	return &res, nil
 }
@@ -256,19 +274,20 @@ func (r *Repository) GetSessionByID(ctx context.Context, id string) (*Session, e
 }
 
 func (r *Repository) RevokeSessionByID(ctx context.Context, tx pgx.Tx, id string, identityID string) error {
-	sess, err := r.GetSessionByID(ctx, id)
-	if err != nil || sess == nil {
-		return errors.New("session not found")
-	}
-	if sess.IdentityID != identityID {
-		return errors.New("session does not belong to this identity")
-	}
+	var cmdTag pgconn.CommandTag
+	var err error
 	if tx != nil {
-		_, err = tx.Exec(ctx, `DELETE FROM sessions WHERE id = $1 AND identity_id = $2`, id, identityID)
+		cmdTag, err = tx.Exec(ctx, `DELETE FROM sessions WHERE id = $1 AND identity_id = $2`, id, identityID)
 	} else {
-		err = r.queries().RevokeSessionByTokenHash(ctx, sess.TokenHash)
+		cmdTag, err = r.db.Exec(ctx, `DELETE FROM sessions WHERE id = $1 AND identity_id = $2`, id, identityID)
 	}
-	return err
+	if err != nil {
+		return fmt.Errorf("failed to revoke session by ID: %w", err)
+	}
+	if cmdTag.RowsAffected() == 0 {
+		return errors.New("session not found or does not belong to this identity")
+	}
+	return nil
 }
 
 func (r *Repository) GetSessionsByIdentityID(ctx context.Context, identityID string) ([]Session, error) {

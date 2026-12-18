@@ -18,6 +18,12 @@ ORDER BY created_at DESC
 LIMIT 1
 FOR UPDATE;
 
+-- name: LockRegistrationNonceById :one
+SELECT id, public_key, nonce, expires_at, used, failed_attempts, created_at
+FROM registration_nonces
+WHERE id = $1 AND public_key = $2 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
+FOR UPDATE;
+
 -- name: MarkRegistrationNonceUsed :execrows
 UPDATE registration_nonces
 SET used = TRUE

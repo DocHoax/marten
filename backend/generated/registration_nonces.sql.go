@@ -108,6 +108,28 @@ func (q *Queries) LockRegistrationNonce(ctx context.Context, publicKey []byte) (
 	return i, err
 }
 
+const lockRegistrationNonceById = `-- name: LockRegistrationNonceById :one
+SELECT id, public_key, nonce, expires_at, used, failed_attempts, created_at
+FROM registration_nonces
+WHERE id = $1 AND public_key = $2 AND used = FALSE AND failed_attempts < 3 AND expires_at > CURRENT_TIMESTAMP
+FOR UPDATE
+`
+
+func (q *Queries) LockRegistrationNonceById(ctx context.Context, arg LockRegistrationNonceByIdParams) (RegistrationNonce, error) {
+	row := q.db.QueryRow(ctx, lockRegistrationNonceById, arg.ID, arg.PublicKey)
+	var i RegistrationNonce
+	err := row.Scan(
+		&i.ID,
+		&i.PublicKey,
+		&i.Nonce,
+		&i.ExpiresAt,
+		&i.Used,
+		&i.FailedAttempts,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const lockoutRegistrationNonce = `-- name: LockoutRegistrationNonce :execrows
 UPDATE registration_nonces
 SET used = TRUE, failed_attempts = 3
