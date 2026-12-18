@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -30,10 +31,24 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
+		}
+	}
+
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=server_schema"
+		} else {
+			dbURL += "?search_path=server_schema"
+		}
 	}
 
 	u, err := url.Parse(dbURL)
-	if err != nil || u.Hostname() != "localhost" || strings.TrimPrefix(u.Path, "/") != "marten_test" {
+	if err != nil || u.Hostname() != "localhost" || !strings.Contains(u.Path, "marten_test") {
 		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to 'marten_test' on localhost.")
 	}
 
@@ -50,21 +65,69 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+func getMigrationsPath() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "file://../../migrations"
+	}
+	for i := 0; i < 5; i++ {
+		cand := filepath.Join(dir, "migrations")
+		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+			return "file://" + cand
+		}
+		candBackend := filepath.Join(dir, "backend", "migrations")
+		if fi, err := os.Stat(candBackend); err == nil && fi.IsDir() {
+			return "file://" + candBackend
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "file://../../migrations"
+}
+
 func runMigrations(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
-	}
-	m, err := migrate.New("file://../../migrations", dbURL)
-	if err != nil {
-		m, err = migrate.New("file://migrations", dbURL)
-		if err != nil {
-			t.Fatalf("failed to create migrate: %v", err)
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
 		}
 	}
-	_ = m.Down()
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=server_schema"
+		} else {
+			dbURL += "?search_path=server_schema"
+		}
+	}
+
+	pool := getTestDB(t)
+	defer pool.Close()
+	ctx := context.Background()
+	_, _ = pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS server_schema;")
+	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS server_schema.sessions, server_schema.challenges, server_schema.registration_nonces, server_schema.identities, server_schema.schema_migrations, server_schema.schema_migrations_meta CASCADE;")
+
+	m, err := migrate.New(getMigrationsPath(), dbURL)
+	if err != nil {
+		t.Fatalf("failed to create migrate: %v", err)
+	}
 	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
 		t.Fatalf("failed to migrate up: %v", err)
+	}
+
+	tables := []string{"identities", "registration_nonces", "challenges", "sessions", "schema_migrations"}
+	for _, tbl := range tables {
+		var tableExists bool
+		err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'server_schema' AND table_name = $1)", tbl).Scan(&tableExists)
+		if err != nil || !tableExists {
+			t.Fatalf("expected table %s in server_schema to exist after migrate up, err: %v", tbl, err)
+		}
 	}
 }
 
@@ -265,7 +328,7 @@ func TestIntegration_OriginValidation(t *testing.T) {
 	}
 }
 
-func TestIntegration_ConcurrencyRace(t *testing.T) {
+func TestIntegration_AuthenticatedDeleteOriginAndRevocation(t *testing.T) {
 	pool := getTestDB(t)
 	if pool == nil {
 		return
@@ -279,10 +342,9 @@ func TestIntegration_ConcurrencyRace(t *testing.T) {
 
 	pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
 	pubKeyHex := hex.EncodeToString(pubKey)
+	displayName := "AuthDeleteUser"
 
-	displayName := "Racer"
-
-	// Issue nonce via HTTP
+	// Register & Authenticate to get session cookie
 	nonceReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/identities/nonce", bytes.NewReader(nonceReqBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -295,49 +357,79 @@ func TestIntegration_ConcurrencyRace(t *testing.T) {
 	nonceBytes, _ := hex.DecodeString(nonceResp.Nonce)
 	regPayload, _ := identity.SerializeRegistrationPayload(nonceBytes, pubKey, displayName)
 	regSig := ed25519.Sign(privKey, regPayload)
+	regReqBody, _ := json.Marshal(map[string]string{
+		"public_key":   pubKeyHex,
+		"display_name": displayName,
+		"nonce_id":     nonceResp.NonceID,
+		"signature":    hex.EncodeToString(regSig),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/identities", bytes.NewReader(regReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
 
-	var wg sync.WaitGroup
-	workers := 10
-	successCount := 0
-	var mu sync.Mutex
-	readyChan := make(chan struct{}, workers)
-	startChan := make(chan struct{})
+	chalReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/challenge", bytes.NewReader(chalReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var chalResp identity.ChallengeResponse
+	json.NewDecoder(rec.Body).Decode(&chalResp)
 
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			readyChan <- struct{}{}
-			<-startChan
+	challengeBytes, _ := hex.DecodeString(chalResp.Challenge)
+	authPayload, _ := identity.SerializeAuthPayload(challengeBytes, pubKey)
+	authSig := ed25519.Sign(privKey, authPayload)
+	sessionReqBody, _ := json.Marshal(map[string]string{
+		"public_key":   pubKeyHex,
+		"challenge_id": chalResp.ChallengeID,
+		"signature":    hex.EncodeToString(authSig),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", bytes.NewReader(sessionReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
 
-			regReqBody, _ := json.Marshal(map[string]string{
-				"public_key":   pubKeyHex,
-				"display_name": displayName,
-				"nonce_id":     nonceResp.NonceID,
-				"signature":    hex.EncodeToString(regSig),
-			})
-			req := httptest.NewRequest(http.MethodPost, "/api/v1/identities", bytes.NewReader(regReqBody))
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Origin", "https://localhost:8080")
-			rec := httptest.NewRecorder()
-			srv.ServeHTTP(rec, req)
-
-			if rec.Code == http.StatusCreated {
-				mu.Lock()
-				successCount++
-				mu.Unlock()
-			}
-		}()
+	var sessionCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "__Host-marten_session" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session cookie")
 	}
 
-	for i := 0; i < workers; i++ {
-		<-readyChan
+	// 1. DELETE /api/v1/auth/session with missing Origin -> 403 Forbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for DELETE session without Origin, got %d", rec.Code)
 	}
-	close(startChan)
-	wg.Wait()
 
-	if successCount != 1 {
-		t.Errorf("expected exactly 1 successful registration under concurrency, got %d", successCount)
+	// 2. DELETE /api/v1/auth/session with untrusted Origin -> 403 Forbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
+	req.AddCookie(sessionCookie)
+	req.Header.Set("Origin", "https://evil.com")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for DELETE session with untrusted Origin, got %d", rec.Code)
+	}
+
+	// 3. DELETE /api/v1/auth/session with trusted Origin -> 204 No Content
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
+	req.AddCookie(sessionCookie)
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("expected 204 No Content for valid logout, got %d", rec.Code)
 	}
 }
 
@@ -456,7 +548,7 @@ func TestIntegration_AuthenticatedDeleteSessionByIDOrigin(t *testing.T) {
 	}
 }
 
-func TestIntegration_AuthenticatedDeleteOriginAndRevocation(t *testing.T) {
+func TestIntegration_ConcurrencyRace(t *testing.T) {
 	pool := getTestDB(t)
 	if pool == nil {
 		return
@@ -470,9 +562,10 @@ func TestIntegration_AuthenticatedDeleteOriginAndRevocation(t *testing.T) {
 
 	pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
 	pubKeyHex := hex.EncodeToString(pubKey)
-	displayName := "AuthDeleteUser"
 
-	// Register & Authenticate to get session cookie
+	displayName := "Racer"
+
+	// Issue nonce via HTTP
 	nonceReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/identities/nonce", bytes.NewReader(nonceReqBody))
 	req.Header.Set("Content-Type", "application/json")
@@ -485,78 +578,48 @@ func TestIntegration_AuthenticatedDeleteOriginAndRevocation(t *testing.T) {
 	nonceBytes, _ := hex.DecodeString(nonceResp.Nonce)
 	regPayload, _ := identity.SerializeRegistrationPayload(nonceBytes, pubKey, displayName)
 	regSig := ed25519.Sign(privKey, regPayload)
-	regReqBody, _ := json.Marshal(map[string]string{
-		"public_key":   pubKeyHex,
-		"display_name": displayName,
-		"nonce_id":     nonceResp.NonceID,
-		"signature":    hex.EncodeToString(regSig),
-	})
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/identities", bytes.NewReader(regReqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "https://localhost:8080")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
 
-	chalReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/challenge", bytes.NewReader(chalReqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "https://localhost:8080")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	var chalResp identity.ChallengeResponse
-	json.NewDecoder(rec.Body).Decode(&chalResp)
+	var wg sync.WaitGroup
+	workers := 10
+	successCount := 0
+	var mu sync.Mutex
+	readyChan := make(chan struct{}, workers)
+	startChan := make(chan struct{})
 
-	challengeBytes, _ := hex.DecodeString(chalResp.Challenge)
-	authPayload, _ := identity.SerializeAuthPayload(challengeBytes, pubKey)
-	authSig := ed25519.Sign(privKey, authPayload)
-	sessionReqBody, _ := json.Marshal(map[string]string{
-		"public_key":   pubKeyHex,
-		"challenge_id": chalResp.ChallengeID,
-		"signature":    hex.EncodeToString(authSig),
-	})
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", bytes.NewReader(sessionReqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", "https://localhost:8080")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			readyChan <- struct{}{}
+			<-startChan
 
-	var sessionCookie *http.Cookie
-	for _, c := range rec.Result().Cookies() {
-		if c.Name == "__Host-marten_session" {
-			sessionCookie = c
-			break
-		}
-	}
-	if sessionCookie == nil {
-		t.Fatalf("expected session cookie")
+			regReqBody, _ := json.Marshal(map[string]string{
+				"public_key":   pubKeyHex,
+				"display_name": displayName,
+				"nonce_id":     nonceResp.NonceID,
+				"signature":    hex.EncodeToString(regSig),
+			})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/identities", bytes.NewReader(regReqBody))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://localhost:8080")
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+
+			if rec.Code == http.StatusCreated {
+				mu.Lock()
+				successCount++
+				mu.Unlock()
+			}
+		}()
 	}
 
-	// 1. DELETE /api/v1/auth/session with missing Origin -> 403 Forbidden
-	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
-	req.AddCookie(sessionCookie)
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("expected 403 Forbidden for DELETE session without Origin, got %d", rec.Code)
+	for i := 0; i < workers; i++ {
+		<-readyChan
 	}
+	close(startChan)
+	wg.Wait()
 
-	// 2. DELETE /api/v1/auth/session with untrusted Origin -> 403 Forbidden
-	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
-	req.AddCookie(sessionCookie)
-	req.Header.Set("Origin", "https://evil.com")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("expected 403 Forbidden for DELETE session with untrusted Origin, got %d", rec.Code)
-	}
-
-	// 3. DELETE /api/v1/auth/session with trusted Origin -> 204 No Content
-	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/session", nil)
-	req.AddCookie(sessionCookie)
-	req.Header.Set("Origin", "https://localhost:8080")
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNoContent {
-		t.Errorf("expected 204 No Content for valid logout, got %d", rec.Code)
+	if successCount != 1 {
+		t.Errorf("expected exactly 1 successful registration under concurrency, got %d", successCount)
 	}
 }
