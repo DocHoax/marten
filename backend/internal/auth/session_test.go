@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -20,8 +19,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var migrationOnce sync.Once
-
 func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
@@ -31,6 +28,14 @@ func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 		if err == nil && u.User == nil {
 			u.User = url.UserPassword("marten", "marten_dev_password")
 			dbURL = u.String()
+		}
+	}
+
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=auth_schema"
+		} else {
+			dbURL += "?search_path=auth_schema"
 		}
 	}
 
@@ -64,6 +69,9 @@ func isAuthTestDatabase(rawURL string) bool {
 		return false
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
+	if idx := strings.Index(dbName, "?"); idx != -1 {
+		dbName = dbName[:idx]
+	}
 	return dbName == "marten_test"
 }
 
@@ -91,31 +99,37 @@ func getMigrationsPath() string {
 }
 
 func runMigrations(t *testing.T) {
-	migrationOnce.Do(func() {
-		dbURL := os.Getenv("DATABASE_URL")
-		if dbURL == "" {
-			dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
+		}
+	}
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=auth_schema"
 		} else {
-			u, err := url.Parse(dbURL)
-			if err == nil && u.User == nil {
-				u.User = url.UserPassword("marten", "marten_dev_password")
-				dbURL = u.String()
-			}
+			dbURL += "?search_path=auth_schema"
 		}
+	}
 
-		pool := getAuthTestDB(t)
-		defer pool.Close()
-		ctx := context.Background()
-		_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS sessions, challenges, registration_nonces, identities, schema_migrations, schema_migrations_meta CASCADE;")
+	pool := getAuthTestDB(t)
+	defer pool.Close()
+	ctx := context.Background()
+	_, _ = pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS auth_schema;")
+	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS auth_schema.sessions, auth_schema.challenges, auth_schema.registration_nonces, auth_schema.identities, auth_schema.schema_migrations, auth_schema.schema_migrations_meta CASCADE;")
 
-		m, err := migrate.New(getMigrationsPath(), dbURL)
-		if err != nil {
-			t.Fatalf("failed to create migrate: %v", err)
-		}
-		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-			t.Fatalf("failed to migrate up: %v", err)
-		}
-	})
+	m, err := migrate.New(getMigrationsPath(), dbURL)
+	if err != nil {
+		t.Fatalf("failed to create migrate: %v", err)
+	}
+	if err := m.Up(); err != nil && err != migrate.ErrNoChange {
+		t.Fatalf("failed to migrate up: %v", err)
+	}
 }
 
 func insertMockIdentity(ctx context.Context, t *testing.T, pool *pgxpool.Pool, identityID string) {

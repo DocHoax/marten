@@ -341,6 +341,121 @@ func TestIntegration_ConcurrencyRace(t *testing.T) {
 	}
 }
 
+func TestIntegration_AuthenticatedDeleteSessionByIDOrigin(t *testing.T) {
+	pool := getTestDB(t)
+	if pool == nil {
+		return
+	}
+	defer pool.Close()
+	runMigrations(t)
+
+	cfg := &config.Config{Port: "8080", CORSOrigin: "https://localhost:8080"}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	srv := New(cfg, pool, logger)
+
+	pubKey, privKey, _ := ed25519.GenerateKey(rand.Reader)
+	pubKeyHex := hex.EncodeToString(pubKey)
+	displayName := "SessionIDUser"
+
+	// Register & Authenticate to get session cookie & session ID
+	nonceReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/identities/nonce", bytes.NewReader(nonceReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var nonceResp identity.NonceResponse
+	json.NewDecoder(rec.Body).Decode(&nonceResp)
+
+	nonceBytes, _ := hex.DecodeString(nonceResp.Nonce)
+	regPayload, _ := identity.SerializeRegistrationPayload(nonceBytes, pubKey, displayName)
+	regSig := ed25519.Sign(privKey, regPayload)
+	regReqBody, _ := json.Marshal(map[string]string{
+		"public_key":   pubKeyHex,
+		"display_name": displayName,
+		"nonce_id":     nonceResp.NonceID,
+		"signature":    hex.EncodeToString(regSig),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/identities", bytes.NewReader(regReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	chalReqBody, _ := json.Marshal(map[string]string{"public_key": pubKeyHex})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/challenge", bytes.NewReader(chalReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var chalResp identity.ChallengeResponse
+	json.NewDecoder(rec.Body).Decode(&chalResp)
+
+	challengeBytes, _ := hex.DecodeString(chalResp.Challenge)
+	authPayload, _ := identity.SerializeAuthPayload(challengeBytes, pubKey)
+	authSig := ed25519.Sign(privKey, authPayload)
+	sessionReqBody, _ := json.Marshal(map[string]string{
+		"public_key":   pubKeyHex,
+		"challenge_id": chalResp.ChallengeID,
+		"signature":    hex.EncodeToString(authSig),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", bytes.NewReader(sessionReqBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	var sessionCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "__Host-marten_session" {
+			sessionCookie = c
+			break
+		}
+	}
+	if sessionCookie == nil {
+		t.Fatalf("expected session cookie")
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/auth/session", nil)
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	var sessionInfo struct {
+		SessionID string `json:"session_id"`
+	}
+	json.NewDecoder(rec.Body).Decode(&sessionInfo)
+	sessionID := sessionInfo.SessionID
+
+	// 1. DELETE /api/v1/auth/sessions/{id} with missing Origin -> 403 Forbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/sessions/"+sessionID, nil)
+	req.AddCookie(sessionCookie)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for DELETE session by ID without Origin, got %d", rec.Code)
+	}
+
+	// 2. DELETE /api/v1/auth/sessions/{id} with untrusted Origin -> 403 Forbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/sessions/"+sessionID, nil)
+	req.AddCookie(sessionCookie)
+	req.Header.Set("Origin", "https://evil.com")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("expected 403 Forbidden for DELETE session by ID with untrusted Origin, got %d", rec.Code)
+	}
+
+	// 3. DELETE /api/v1/auth/sessions/{id} with trusted Origin -> 204 No Content
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/auth/sessions/"+sessionID, nil)
+	req.AddCookie(sessionCookie)
+	req.Header.Set("Origin", "https://localhost:8080")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("expected 204 No Content for valid session revocation by ID, got %d", rec.Code)
+	}
+}
+
 func TestIntegration_AuthenticatedDeleteOriginAndRevocation(t *testing.T) {
 	pool := getTestDB(t)
 	if pool == nil {

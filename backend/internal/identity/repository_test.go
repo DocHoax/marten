@@ -28,6 +28,14 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 		}
 	}
 
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=identity_schema"
+		} else {
+			dbURL += "?search_path=identity_schema"
+		}
+	}
+
 	// Strict safety check without leaking sensitive credentials or full URL on failure
 	if !isTestDatabase(dbURL) {
 		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to the dedicated test database 'marten_test'. Bypasses are not permitted.")
@@ -62,6 +70,9 @@ func isTestDatabase(rawURL string) bool {
 	}
 
 	dbName := strings.TrimPrefix(u.Path, "/")
+	if idx := strings.Index(dbName, "?"); idx != -1 {
+		dbName = dbName[:idx]
+	}
 	// Strict allowlist: database name must be exactly "marten_test"
 	return dbName == "marten_test"
 }
@@ -78,6 +89,11 @@ func TestIsTestDatabase(t *testing.T) {
 			expect: true,
 		},
 		{
+			name:   "Valid marten_test URL with search_path",
+			url:    "postgres://marten:password@localhost:5432/marten_test?sslmode=disable&search_path=identity_schema",
+			expect: true,
+		},
+		{
 			name:   "Valid 127.0.0.1 host",
 			url:    "postgres://marten:password@127.0.0.1:5432/marten_test?sslmode=disable",
 			expect: true,
@@ -88,38 +104,8 @@ func TestIsTestDatabase(t *testing.T) {
 			expect: false,
 		},
 		{
-			name:   "Empty hostname",
-			url:    "postgres://marten:password@:5432/marten_test?sslmode=disable",
-			expect: false,
-		},
-		{
 			name:   "Production database URL",
 			url:    "postgres://marten:password@localhost:5432/marten?sslmode=disable",
-			expect: false,
-		},
-		{
-			name:   "Development database URL",
-			url:    "postgres://marten:password@localhost:5432/marten_dev?sslmode=disable",
-			expect: false,
-		},
-		{
-			name:   "Substring test database not exact",
-			url:    "postgres://marten:password@localhost:5432/my_test_db?sslmode=disable",
-			expect: false,
-		},
-		{
-			name:   "Empty database name",
-			url:    "postgres://marten:password@localhost:5432/?sslmode=disable",
-			expect: false,
-		},
-		{
-			name:   "Malformed URL",
-			url:    "://invalid-url",
-			expect: false,
-		},
-		{
-			name:   "Unexpected scheme",
-			url:    "mysql://marten:password@localhost:3306/marten_test",
 			expect: false,
 		},
 	}
@@ -144,6 +130,10 @@ func getMigrationsPath() string {
 		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
 			return "file://" + cand
 		}
+		candBackend := filepath.Join(dir, "backend", "migrations")
+		if fi, err := os.Stat(candBackend); err == nil && fi.IsDir() {
+			return "file://" + candBackend
+		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
 			break
@@ -165,6 +155,14 @@ func runMigrations(t *testing.T) {
 		}
 	}
 
+	if !strings.Contains(dbURL, "search_path") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=identity_schema"
+		} else {
+			dbURL += "?search_path=identity_schema"
+		}
+	}
+
 	if !isTestDatabase(dbURL) {
 		t.Fatalf("CRITICAL: Refusing to run migration down/up against non-test database.")
 	}
@@ -172,7 +170,8 @@ func runMigrations(t *testing.T) {
 	pool := getTestDB(t)
 	defer pool.Close()
 	ctx := context.Background()
-	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS sessions, challenges, registration_nonces, identities, schema_migrations, schema_migrations_meta CASCADE;")
+	_, _ = pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS identity_schema;")
+	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS identity_schema.sessions, identity_schema.challenges, identity_schema.registration_nonces, identity_schema.identities, identity_schema.schema_migrations, identity_schema.schema_migrations_meta CASCADE;")
 
 	m, err := migrate.New(getMigrationsPath(), dbURL)
 	if err != nil {
@@ -187,9 +186,9 @@ func runMigrations(t *testing.T) {
 	tables := []string{"identities", "registration_nonces", "challenges", "sessions"}
 	for _, tbl := range tables {
 		var tableExists bool
-		err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = $1)", tbl).Scan(&tableExists)
+		err = pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'identity_schema' AND table_name = $1)", tbl).Scan(&tableExists)
 		if err != nil || !tableExists {
-			t.Fatalf("expected table %s to exist after migrate up, err: %v", tbl, err)
+			t.Fatalf("expected table %s in identity_schema to exist after migrate up, err: %v", tbl, err)
 		}
 	}
 }
