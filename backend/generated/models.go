@@ -38,6 +38,11 @@ type RegistrationNonce struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+type LockRegistrationNonceByIdParams struct {
+	ID        string `json:"id"`
+	PublicKey []byte `json:"public_key"`
+}
+
 type SchemaMigrationsMetum struct {
 	Version   string             `json:"version"`
 	AppliedAt pgtype.Timestamptz `json:"applied_at"`

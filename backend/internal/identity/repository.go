@@ -8,6 +8,7 @@ import (
 
 	"github.com/DocHoax/marten/backend/generated"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,6 +47,31 @@ func (r *Repository) CreateIdentity(ctx context.Context, publicKey []byte, displ
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to create identity: %w", err)
+	}
+	return &res, nil
+}
+
+func (r *Repository) CreateIdentityInTx(ctx context.Context, tx pgx.Tx, publicKey []byte, displayName string) (*Identity, error) {
+	if len(publicKey) != 32 {
+		return nil, errors.New("public key must be exactly 32 bytes")
+	}
+	res, err := r.txQueries(tx).CreateIdentity(ctx, generated.CreateIdentityParams{
+		PublicKey:   publicKey,
+		DisplayName: displayName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create identity: %w", err)
+	}
+	return &res, nil
+}
+
+func (r *Repository) GetIdentityById(ctx context.Context, id string) (*Identity, error) {
+	res, err := r.queries().GetIdentityById(ctx, id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get identity by ID: %w", err)
 	}
 	return &res, nil
 }
@@ -104,6 +130,23 @@ func (r *Repository) LockRegistrationNonce(ctx context.Context, tx pgx.Tx, publi
 	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to lock registration nonce: %w", err)
+	}
+	return &res, nil
+}
+
+func (r *Repository) LockRegistrationNonceById(ctx context.Context, tx pgx.Tx, id string, publicKey []byte) (*RegistrationNonce, error) {
+	if len(publicKey) != 32 {
+		return nil, errors.New("public key must be exactly 32 bytes")
+	}
+	res, err := r.txQueries(tx).LockRegistrationNonceById(ctx, generated.LockRegistrationNonceByIdParams{
+		ID:        id,
+		PublicKey: publicKey,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to lock registration nonce by id: %w", err)
 	}
 	return &res, nil
 }
@@ -187,6 +230,21 @@ func (r *Repository) CreateSession(ctx context.Context, identityID string, token
 	return &res, nil
 }
 
+func (r *Repository) CreateSessionInTx(ctx context.Context, tx pgx.Tx, identityID string, tokenHash []byte, expiresAt time.Time) (*Session, error) {
+	if len(tokenHash) != 32 {
+		return nil, errors.New("token hash must be exactly 32 bytes")
+	}
+	res, err := r.txQueries(tx).CreateSession(ctx, generated.CreateSessionParams{
+		IdentityID: identityID,
+		TokenHash:  tokenHash,
+		ExpiresAt:  expiresAt,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create session: %w", err)
+	}
+	return &res, nil
+}
+
 func (r *Repository) GetSessionByTokenHash(ctx context.Context, tokenHash []byte) (*Session, error) {
 	if len(tokenHash) != 32 {
 		return nil, errors.New("token hash must be exactly 32 bytes")
@@ -199,6 +257,37 @@ func (r *Repository) GetSessionByTokenHash(ctx context.Context, tokenHash []byte
 		return nil, fmt.Errorf("failed to get session by token hash: %w", err)
 	}
 	return &res, nil
+}
+
+func (r *Repository) GetSessionByID(ctx context.Context, id string) (*Session, error) {
+	var s Session
+	err := r.db.QueryRow(ctx, `SELECT id, identity_id, token_hash, created_at, expires_at FROM sessions WHERE id = $1 AND expires_at > CURRENT_TIMESTAMP`, id).Scan(
+		&s.ID, &s.IdentityID, &s.TokenHash, &s.CreatedAt, &s.ExpiresAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get session by ID: %w", err)
+	}
+	return &s, nil
+}
+
+func (r *Repository) RevokeSessionByID(ctx context.Context, tx pgx.Tx, id string, identityID string) error {
+	var cmdTag pgconn.CommandTag
+	var err error
+	if tx != nil {
+		cmdTag, err = tx.Exec(ctx, `DELETE FROM sessions WHERE id = $1 AND identity_id = $2`, id, identityID)
+	} else {
+		cmdTag, err = r.db.Exec(ctx, `DELETE FROM sessions WHERE id = $1 AND identity_id = $2`, id, identityID)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to revoke session by ID: %w", err)
+	}
+	if cmdTag.RowsAffected() == 0 {
+		return errors.New("session not found or does not belong to this identity")
+	}
+	return nil
 }
 
 func (r *Repository) GetSessionsByIdentityID(ctx context.Context, identityID string) ([]Session, error) {

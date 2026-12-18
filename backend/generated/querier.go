@@ -27,6 +27,7 @@ type Querier interface {
 	IncrementRegistrationNonceFailedAttempts(ctx context.Context, id string) (int64, error)
 	LockChallenge(ctx context.Context, id string) (Challenge, error)
 	LockRegistrationNonce(ctx context.Context, publicKey []byte) (RegistrationNonce, error)
+	LockRegistrationNonceById(ctx context.Context, arg LockRegistrationNonceByIdParams) (RegistrationNonce, error)
 	LockoutChallenge(ctx context.Context, id string) (int64, error)
 	LockoutRegistrationNonce(ctx context.Context, id string) (int64, error)
 	MarkChallengeUsed(ctx context.Context, id string) (int64, error)

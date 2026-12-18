@@ -2,22 +2,28 @@ package server
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"github.com/DocHoax/marten/backend/internal/auth"
 	"github.com/DocHoax/marten/backend/internal/config"
+	"github.com/DocHoax/marten/backend/internal/httpkit"
+	"github.com/DocHoax/marten/backend/internal/identity"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type Server struct {
-	router *chi.Mux
-	db     *pgxpool.Pool
-	logger *slog.Logger
-	cfg    *config.Config
+	router   *chi.Mux
+	db       *pgxpool.Pool
+	logger   *slog.Logger
+	cfg      *config.Config
+	identity *identity.Service
+	session  *auth.SessionService
 }
 
 func New(cfg *config.Config, db *pgxpool.Pool, logger *slog.Logger) *Server {
@@ -27,6 +33,9 @@ func New(cfg *config.Config, db *pgxpool.Pool, logger *slog.Logger) *Server {
 		logger: logger,
 		cfg:    cfg,
 	}
+
+	s.identity = identity.NewService(db)
+	s.session = auth.NewSessionService(db)
 
 	s.routes()
 	return s
@@ -64,6 +73,38 @@ func (s *Server) routes() {
 
 	s.router.Get("/health", s.handleHealth())
 	s.router.Get("/ready", s.handleReady())
+
+	// Identity and authentication routes
+	identityHandlers := identity.NewIdentityHandlers(s.identity, s.db, s.logger)
+
+	// Origin validator for state-changing requests (defense-in-depth alongside SameSite=Strict).
+	originValidator := auth.NewOriginValidator(s.cfg.CORSOrigin, s.logger)
+
+	// Public routes (registration + authentication) with Origin validation for state-changing requests.
+	s.router.Group(func(r chi.Router) {
+		r.Use(originValidator.Handler)
+		r.Post("/api/v1/identities/nonce", identityHandlers.IssueNonceHandler())
+		r.Post("/api/v1/identities", identityHandlers.RegisterHandler())
+		r.Post("/api/v1/auth/challenge", identityHandlers.IssueChallengeHandler())
+		r.Post("/api/v1/auth/session", identityHandlers.CreateSessionHandler())
+	})
+
+	// Session management routes (require authentication).
+	s.router.Group(func(r chi.Router) {
+		r.Use(auth.NewSessionMiddleware(s.session, s.logger).Handler)
+		r.Get("/api/v1/auth/session", s.handleGetSession)
+		r.Delete("/api/v1/auth/session", s.handleDeleteSession)
+		r.Delete("/api/v1/auth/sessions/{id}", s.handleDeleteSessionByID)
+	})
+}
+
+// SessionResponse represents the response body for GET /api/v1/auth/session.
+type SessionResponse struct {
+	SessionID   string    `json:"session_id"`
+	IdentityID  string    `json:"identity_id"`
+	PublicKey   string    `json:"public_key"`
+	DisplayName string    `json:"display_name"`
+	ExpiresAt   time.Time `json:"expires_at"`
 }
 
 type HealthResponse struct {
@@ -119,4 +160,72 @@ func (s *Server) handleReady() http.HandlerFunc {
 			Timestamp: time.Now().UTC(),
 		})
 	}
+}
+
+// handleGetSession handles GET /api/v1/auth/session.
+// Returns the authenticated identity and safe session metadata.
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	ident := auth.GetAuthenticatedIdentity(r)
+	if ident == nil {
+		httpkit.WriteJSONError(w, http.StatusUnauthorized, "authentication required", "unauthenticated")
+		return
+	}
+
+	resp := SessionResponse{
+		SessionID:   ident.SessionID,
+		IdentityID:  ident.IdentityID,
+		PublicKey:   hex.EncodeToString(ident.PublicKey),
+		DisplayName: ident.DisplayName,
+		ExpiresAt:   ident.ExpiresAt,
+	}
+	httpkit.WriteJSON(w, http.StatusOK, resp)
+}
+
+// handleDeleteSession handles DELETE /api/v1/auth/session.
+// Revokes the current session and clears the cookie.
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	ident := auth.GetAuthenticatedIdentity(r)
+	if ident == nil {
+		httpkit.WriteJSONError(w, http.StatusUnauthorized, "authentication required", "unauthenticated")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.session.RevokeSession(ctx, ident.SessionID, ident.IdentityID); err != nil {
+		s.logger.Info("session revocation failed", slog.String("error", err.Error()))
+		httpkit.WriteJSONError(w, http.StatusInternalServerError, "failed to revoke session", "revocation_failed")
+		return
+	}
+
+	httpkit.ClearSessionCookie(w)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDeleteSessionByID handles DELETE /api/v1/auth/sessions/{id}.
+// Revokes an individual session belonging to the authenticated identity.
+func (s *Server) handleDeleteSessionByID(w http.ResponseWriter, r *http.Request) {
+	ident := auth.GetAuthenticatedIdentity(r)
+	if ident == nil {
+		httpkit.WriteJSONError(w, http.StatusUnauthorized, "authentication required", "unauthenticated")
+		return
+	}
+
+	sessionID := chi.URLParam(r, "id")
+	if sessionID == "" {
+		httpkit.WriteJSONError(w, http.StatusBadRequest, "session ID is required", "missing_session_id")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	if err := s.session.RevokeSession(ctx, sessionID, ident.IdentityID); err != nil {
+		s.logger.Info("session revocation failed", slog.String("error", err.Error()), slog.String("session_id", sessionID))
+		httpkit.WriteJSONError(w, http.StatusInternalServerError, "failed to revoke session", "revocation_failed")
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
 }
