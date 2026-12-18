@@ -39,17 +39,28 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 		}
 	}
 
-	if !strings.Contains(dbURL, "search_path") {
-		if strings.Contains(dbURL, "?") {
-			dbURL += "&search_path=server_schema"
+	// Explicitly enforce search_path=server_schema
+	if !strings.Contains(dbURL, "search_path=server_schema") {
+		if strings.Contains(dbURL, "search_path=") {
+			// replace existing search_path
+			idx := strings.Index(dbURL, "search_path=")
+			endIdx := strings.Index(dbURL[idx:], "&")
+			if endIdx == -1 {
+				dbURL = dbURL[:idx] + "search_path=server_schema"
+			} else {
+				dbURL = dbURL[:idx] + "search_path=server_schema" + dbURL[idx+endIdx:]
+			}
 		} else {
-			dbURL += "?search_path=server_schema"
+			if strings.Contains(dbURL, "?") {
+				dbURL += "&search_path=server_schema"
+			} else {
+				dbURL += "?search_path=server_schema"
+			}
 		}
 	}
 
-	u, err := url.Parse(dbURL)
-	if err != nil || u.Hostname() != "localhost" || !strings.Contains(u.Path, "marten_test") {
-		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to 'marten_test' on localhost.")
+	if !isTestDatabaseAndSchema(dbURL, "server_schema") {
+		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to 'marten_test' on localhost with search_path=server_schema.")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -63,6 +74,31 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 		t.Skipf("Skipping integration test: postgres not available: %v", err)
 	}
 	return pool
+}
+
+func isTestDatabaseAndSchema(rawURL string, expectedSchema string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return false
+	}
+	host := u.Hostname()
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return false
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if idx := strings.Index(dbName, "?"); idx != -1 {
+		dbName = dbName[:idx]
+	}
+	// Exact database name check (no sub-databases like marten_test_backup)
+	if dbName != "marten_test" {
+		return false
+	}
+	q := u.Query()
+	searchPath := q.Get("search_path")
+	return searchPath == expectedSchema
 }
 
 func getMigrationsPath() string {
@@ -99,12 +135,16 @@ func runMigrations(t *testing.T) {
 			dbURL = u.String()
 		}
 	}
-	if !strings.Contains(dbURL, "search_path") {
+	if !strings.Contains(dbURL, "search_path=server_schema") {
 		if strings.Contains(dbURL, "?") {
 			dbURL += "&search_path=server_schema"
 		} else {
 			dbURL += "?search_path=server_schema"
 		}
+	}
+
+	if !isTestDatabaseAndSchema(dbURL, "server_schema") {
+		t.Fatalf("CRITICAL: Refusing to run migrations against unvalidated database/schema.")
 	}
 
 	pool := getTestDB(t)

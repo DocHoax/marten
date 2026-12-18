@@ -17,7 +17,7 @@ Marten provides a privacy-first, pseudonymous REST API over HTTP with JSON paylo
 | POST | `/api/v1/auth/challenge` | 200 OK | 400 Bad Request, 403 Forbidden | No | Yes |
 | POST | `/api/v1/auth/session` | 200 OK | 401 Unauthorized, 403 Forbidden | No | Yes |
 | GET | `/api/v1/auth/session` | 200 OK | 401 Unauthorized | Yes | No (Safe Method) |
-| DELETE | `/api/v1/auth/session` | 204 No Content | 401 Unauthorized, 403 Forbidden | Yes | Yes |
+| DELETE | `/api/v1/auth/session` | 204 No Content | 401 Unauthorized, 403 Forbidden, 500 Internal Server Error | Yes | Yes |
 | DELETE | `/api/v1/auth/sessions/{id}` | 204 No Content | 400 Bad Request, 401 Unauthorized, 403 Forbidden, 500 Internal Server Error | Yes | Yes |
 
 ---
