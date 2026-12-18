@@ -38,8 +38,8 @@ Marten's frontend architecture separates cryptographic primitives and secure sto
 | POST | `/api/v1/auth/challenge` | `{"public_key": "hex(32B)"}` | `{"challenge": "hex", "challenge_id": "uuid", "expires_in": 60}` | 200, 400, 403 |
 | POST | `/api/v1/auth/session` | `{"public_key": "hex", "challenge_id": "uuid", "signature": "hex(64B)"}` | `{"session_id": "uuid", "identity_id": "uuid", "expires_at": "timestamp"}` + Cookie `__Host-marten_session` | 200, 401, 403 |
 | GET | `/api/v1/auth/session` | None (Cookie auth) | `{"session_id": "uuid", "identity_id": "uuid", "public_key": "hex", "display_name": "str", "expires_at": "timestamp"}` | 200, 401 |
-| DELETE | `/api/v1/auth/session` | None (Cookie auth) | None | 204, 401, 403 |
-| DELETE | `/api/v1/auth/sessions/{id}` | None (Cookie auth, URL param) | None | 204, 401, 403 |
+| DELETE | `/api/v1/auth/session` | None (Cookie auth) | None | 204, 401, 403, 500 |
+| DELETE | `/api/v1/auth/sessions/{id}` | None (Cookie auth, URL param) | None | 204, 400, 401, 403, 500 |
 
 ---
 

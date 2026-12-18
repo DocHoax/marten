@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -27,10 +28,109 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+func validateTestDatabaseURL(rawURL, expectedSchema string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return "", fmt.Errorf("invalid scheme: %s", u.Scheme)
+	}
+	host := u.Hostname()
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return "", fmt.Errorf("unapproved host: %s", host)
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if idx := strings.Index(dbName, "?"); idx != -1 {
+		dbName = dbName[:idx]
+	}
+	if dbName != "marten_test" {
+		return "", fmt.Errorf("invalid database name: %s", dbName)
+	}
+
+	q := u.Query()
+	searchPaths := q["search_path"]
+	if len(searchPaths) != 1 {
+		return "", fmt.Errorf("expected exactly 1 search_path parameter, got %d", len(searchPaths))
+	}
+	if searchPaths[0] != expectedSchema {
+		return "", fmt.Errorf("expected search_path=%s, got %s", expectedSchema, searchPaths[0])
+	}
+
+	if q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+		u.RawQuery = q.Encode()
+	}
+
+	if u.User == nil {
+		u.User = url.UserPassword("marten", "marten_dev_password")
+	}
+
+	return u.String(), nil
+}
+
+func TestValidateTestDatabaseURL(t *testing.T) {
+	tests := []struct {
+		name           string
+		url            string
+		expectedSchema string
+		expectValid    bool
+	}{
+		{
+			name:           "Valid URL",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=server_schema",
+			expectedSchema: "server_schema",
+			expectValid:    true,
+		},
+		{
+			name:           "Sub-database name rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test_backup?sslmode=disable&search_path=server_schema",
+			expectedSchema: "server_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Non-local host rejected",
+			url:            "postgres://marten:pass@remote.db.server:5432/marten_test?sslmode=disable&search_path=server_schema",
+			expectedSchema: "server_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Incorrect schema rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=identity_schema",
+			expectedSchema: "server_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Missing schema rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable",
+			expectedSchema: "server_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Duplicate search_path rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=server_schema&search_path=identity_schema",
+			expectedSchema: "server_schema",
+			expectValid:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateTestDatabaseURL(tc.url, tc.expectedSchema)
+			if tc.expectValid && err != nil {
+				t.Errorf("expected valid, got error: %v", err)
+			}
+			if !tc.expectValid && err == nil {
+				t.Errorf("expected error, got nil")
+			}
+		})
+	}
+}
+
 func getTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=server_schema"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
@@ -39,34 +139,23 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 		}
 	}
 
-	// Explicitly enforce search_path=server_schema
-	if !strings.Contains(dbURL, "search_path=server_schema") {
-		if strings.Contains(dbURL, "search_path=") {
-			// replace existing search_path
-			idx := strings.Index(dbURL, "search_path=")
-			endIdx := strings.Index(dbURL[idx:], "&")
-			if endIdx == -1 {
-				dbURL = dbURL[:idx] + "search_path=server_schema"
-			} else {
-				dbURL = dbURL[:idx] + "search_path=server_schema" + dbURL[idx+endIdx:]
-			}
+	if !strings.Contains(dbURL, "search_path=") {
+		if strings.Contains(dbURL, "?") {
+			dbURL += "&search_path=server_schema"
 		} else {
-			if strings.Contains(dbURL, "?") {
-				dbURL += "&search_path=server_schema"
-			} else {
-				dbURL += "?search_path=server_schema"
-			}
+			dbURL += "?search_path=server_schema"
 		}
 	}
 
-	if !isTestDatabaseAndSchema(dbURL, "server_schema") {
-		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to 'marten_test' on localhost with search_path=server_schema.")
+	validatedURL, err := validateTestDatabaseURL(dbURL, "server_schema")
+	if err != nil {
+		t.Fatalf("CRITICAL: invalid test database URL: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := database.NewPool(ctx, dbURL)
+	pool, err := database.NewPool(ctx, validatedURL)
 	if err != nil {
 		if os.Getenv("CI") == "true" {
 			t.Fatalf("CRITICAL: database connection failed in CI: %v", err)
@@ -74,31 +163,6 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 		t.Skipf("Skipping integration test: postgres not available: %v", err)
 	}
 	return pool
-}
-
-func isTestDatabaseAndSchema(rawURL string, expectedSchema string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
-		return false
-	}
-	host := u.Hostname()
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		return false
-	}
-	dbName := strings.TrimPrefix(u.Path, "/")
-	if idx := strings.Index(dbName, "?"); idx != -1 {
-		dbName = dbName[:idx]
-	}
-	// Exact database name check (no sub-databases like marten_test_backup)
-	if dbName != "marten_test" {
-		return false
-	}
-	q := u.Query()
-	searchPath := q.Get("search_path")
-	return searchPath == expectedSchema
 }
 
 func getMigrationsPath() string {
@@ -127,7 +191,7 @@ func getMigrationsPath() string {
 func runMigrations(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=server_schema"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
@@ -135,7 +199,7 @@ func runMigrations(t *testing.T) {
 			dbURL = u.String()
 		}
 	}
-	if !strings.Contains(dbURL, "search_path=server_schema") {
+	if !strings.Contains(dbURL, "search_path=") {
 		if strings.Contains(dbURL, "?") {
 			dbURL += "&search_path=server_schema"
 		} else {
@@ -143,8 +207,9 @@ func runMigrations(t *testing.T) {
 		}
 	}
 
-	if !isTestDatabaseAndSchema(dbURL, "server_schema") {
-		t.Fatalf("CRITICAL: Refusing to run migrations against unvalidated database/schema.")
+	validatedURL, err := validateTestDatabaseURL(dbURL, "server_schema")
+	if err != nil {
+		t.Fatalf("CRITICAL: Refusing to run migrations against unvalidated database URL: %v", err)
 	}
 
 	pool := getTestDB(t)
@@ -153,7 +218,7 @@ func runMigrations(t *testing.T) {
 	_, _ = pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS server_schema;")
 	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS server_schema.sessions, server_schema.challenges, server_schema.registration_nonces, server_schema.identities, server_schema.schema_migrations, server_schema.schema_migrations_meta CASCADE;")
 
-	m, err := migrate.New(getMigrationsPath(), dbURL)
+	m, err := migrate.New(getMigrationsPath(), validatedURL)
 	if err != nil {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
