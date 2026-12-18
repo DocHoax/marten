@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,12 @@ func getTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
+		}
 	}
 
 	// Strict safety check without leaking sensitive credentials or full URL on failure
@@ -127,10 +134,35 @@ func TestIsTestDatabase(t *testing.T) {
 	}
 }
 
+func getMigrationsPath() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "file://../../migrations"
+	}
+	for i := 0; i < 5; i++ {
+		cand := filepath.Join(dir, "migrations")
+		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+			return "file://" + cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "file://../../migrations"
+}
+
 func runMigrations(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
 		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+	} else {
+		u, err := url.Parse(dbURL)
+		if err == nil && u.User == nil {
+			u.User = url.UserPassword("marten", "marten_dev_password")
+			dbURL = u.String()
+		}
 	}
 
 	if !isTestDatabase(dbURL) {
@@ -142,7 +174,7 @@ func runMigrations(t *testing.T) {
 	ctx := context.Background()
 	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS sessions, challenges, registration_nonces, identities, schema_migrations, schema_migrations_meta CASCADE;")
 
-	m, err := migrate.New("file://../../migrations", dbURL)
+	m, err := migrate.New(getMigrationsPath(), dbURL)
 	if err != nil {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
