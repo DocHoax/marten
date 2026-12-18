@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -66,6 +67,29 @@ func isAuthTestDatabase(rawURL string) bool {
 	return dbName == "marten_test"
 }
 
+func getMigrationsPath() string {
+	dir, err := os.Getwd()
+	if err != nil {
+		return "file://../../migrations"
+	}
+	for i := 0; i < 5; i++ {
+		cand := filepath.Join(dir, "migrations")
+		if fi, err := os.Stat(cand); err == nil && fi.IsDir() {
+			return "file://" + cand
+		}
+		candBackend := filepath.Join(dir, "backend", "migrations")
+		if fi, err := os.Stat(candBackend); err == nil && fi.IsDir() {
+			return "file://" + candBackend
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "file://../../migrations"
+}
+
 func runMigrations(t *testing.T) {
 	migrationOnce.Do(func() {
 		dbURL := os.Getenv("DATABASE_URL")
@@ -79,21 +103,17 @@ func runMigrations(t *testing.T) {
 			}
 		}
 
-		m, err := migrate.New("file://../../migrations", dbURL)
+		pool := getAuthTestDB(t)
+		defer pool.Close()
+		ctx := context.Background()
+		_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS sessions, challenges, registration_nonces, identities, schema_migrations, schema_migrations_meta CASCADE;")
+
+		m, err := migrate.New(getMigrationsPath(), dbURL)
 		if err != nil {
-			m, err = migrate.New("file://migrations", dbURL)
-			if err != nil {
-				t.Fatalf("failed to create migrate: %v", err)
-			}
+			t.Fatalf("failed to create migrate: %v", err)
 		}
 		if err := m.Up(); err != nil && err != migrate.ErrNoChange {
-			if strings.Contains(err.Error(), "dirty") {
-				v, _, _ := m.Version()
-				_ = m.Force(int(v))
-				_ = m.Up()
-			} else {
-				t.Fatalf("failed to migrate up: %v", err)
-			}
+			t.Fatalf("failed to migrate up: %v", err)
 		}
 	})
 }
