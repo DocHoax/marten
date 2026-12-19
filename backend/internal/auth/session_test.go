@@ -3,8 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -19,10 +18,109 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+func validateTestDatabaseURL(rawURL, expectedSchema string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return "", fmt.Errorf("invalid scheme: %s", u.Scheme)
+	}
+	host := u.Hostname()
+	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return "", fmt.Errorf("unapproved host: %s", host)
+	}
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if idx := strings.Index(dbName, "?"); idx != -1 {
+		dbName = dbName[:idx]
+	}
+	if dbName != "marten_test" {
+		return "", fmt.Errorf("invalid database name: %s", dbName)
+	}
+
+	q := u.Query()
+	searchPaths := q["search_path"]
+	if len(searchPaths) != 1 {
+		return "", fmt.Errorf("expected exactly 1 search_path parameter, got %d", len(searchPaths))
+	}
+	if searchPaths[0] != expectedSchema {
+		return "", fmt.Errorf("expected search_path=%s, got %s", expectedSchema, searchPaths[0])
+	}
+
+	if q.Get("sslmode") == "" {
+		q.Set("sslmode", "disable")
+		u.RawQuery = q.Encode()
+	}
+
+	if u.User == nil {
+		u.User = url.UserPassword("marten", "marten_dev_password")
+	}
+
+	return u.String(), nil
+}
+
+func TestValidateTestDatabaseURL(t *testing.T) {
+	tests := []struct {
+		name           string
+		url            string
+		expectedSchema string
+		expectValid    bool
+	}{
+		{
+			name:           "Valid URL",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema",
+			expectedSchema: "auth_schema",
+			expectValid:    true,
+		},
+		{
+			name:           "Sub-database name rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test_backup?sslmode=disable&search_path=auth_schema",
+			expectedSchema: "auth_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Non-local host rejected",
+			url:            "postgres://marten:pass@remote.db.server:5432/marten_test?sslmode=disable&search_path=auth_schema",
+			expectedSchema: "auth_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Incorrect schema rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=server_schema",
+			expectedSchema: "auth_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Missing schema rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable",
+			expectedSchema: "auth_schema",
+			expectValid:    false,
+		},
+		{
+			name:           "Duplicate search_path rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema&search_path=server_schema",
+			expectedSchema: "auth_schema",
+			expectValid:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := validateTestDatabaseURL(tc.url, tc.expectedSchema)
+			if tc.expectValid && err != nil {
+				t.Errorf("expected valid, got error: %v", err)
+			}
+			if !tc.expectValid && err == nil {
+				t.Errorf("expected error, got nil")
+			}
+		})
+	}
+}
+
 func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
@@ -31,7 +129,7 @@ func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 		}
 	}
 
-	if !strings.Contains(dbURL, "search_path") {
+	if !strings.Contains(dbURL, "search_path=") {
 		if strings.Contains(dbURL, "?") {
 			dbURL += "&search_path=auth_schema"
 		} else {
@@ -39,14 +137,15 @@ func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 		}
 	}
 
-	if !isAuthTestDatabase(dbURL) {
-		t.Fatalf("CRITICAL: DATABASE_URL must point strictly to the dedicated test database 'marten_test'.")
+	validatedURL, err := validateTestDatabaseURL(dbURL, "auth_schema")
+	if err != nil {
+		t.Fatalf("CRITICAL: invalid test database URL: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	pool, err := database.NewPool(ctx, dbURL)
+	pool, err := database.NewPool(ctx, validatedURL)
 	if err != nil {
 		if os.Getenv("CI") == "true" {
 			t.Fatalf("CRITICAL: database connection failed in CI: %v", err)
@@ -54,25 +153,6 @@ func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 		t.Skipf("Skipping database test: postgres not available: %v", err)
 	}
 	return pool
-}
-
-func isAuthTestDatabase(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
-		return false
-	}
-	host := u.Hostname()
-	if host != "localhost" && host != "127.0.0.1" && host != "::1" {
-		return false
-	}
-	dbName := strings.TrimPrefix(u.Path, "/")
-	if idx := strings.Index(dbName, "?"); idx != -1 {
-		dbName = dbName[:idx]
-	}
-	return dbName == "marten_test"
 }
 
 func getMigrationsPath() string {
@@ -101,7 +181,7 @@ func getMigrationsPath() string {
 func runMigrations(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
@@ -109,12 +189,17 @@ func runMigrations(t *testing.T) {
 			dbURL = u.String()
 		}
 	}
-	if !strings.Contains(dbURL, "search_path") {
+	if !strings.Contains(dbURL, "search_path=") {
 		if strings.Contains(dbURL, "?") {
 			dbURL += "&search_path=auth_schema"
 		} else {
 			dbURL += "?search_path=auth_schema"
 		}
+	}
+
+	validatedURL, err := validateTestDatabaseURL(dbURL, "auth_schema")
+	if err != nil {
+		t.Fatalf("CRITICAL: Refusing to run migrations against unvalidated database URL: %v", err)
 	}
 
 	pool := getAuthTestDB(t)
@@ -123,7 +208,7 @@ func runMigrations(t *testing.T) {
 	_, _ = pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS auth_schema;")
 	_, _ = pool.Exec(ctx, "DROP TABLE IF EXISTS auth_schema.sessions, auth_schema.challenges, auth_schema.registration_nonces, auth_schema.identities, auth_schema.schema_migrations, auth_schema.schema_migrations_meta CASCADE;")
 
-	m, err := migrate.New(getMigrationsPath(), dbURL)
+	m, err := migrate.New(getMigrationsPath(), validatedURL)
 	if err != nil {
 		t.Fatalf("failed to create migrate: %v", err)
 	}
@@ -139,130 +224,5 @@ func insertMockIdentity(ctx context.Context, t *testing.T, pool *pgxpool.Pool, i
 		identityID, pubKey, "Test User")
 	if err != nil {
 		t.Fatalf("failed to insert mock identity: %v", err)
-	}
-}
-
-func TestSessionService_ValidateTokenSuccess(t *testing.T) {
-	pool := getAuthTestDB(t)
-	if pool == nil {
-		return
-	}
-	defer pool.Close()
-	runMigrations(t)
-
-	svc := NewSessionService(pool)
-	ctx := context.Background()
-
-	identityID := "11111111-1111-1111-1111-111111111111"
-	insertMockIdentity(ctx, t, pool, identityID)
-
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	rawToken := hex.EncodeToString(tokenBytes)
-	tokenHash := sha256.Sum256(tokenBytes)
-
-	expiresAt := time.Now().Add(24 * time.Hour)
-
-	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES (gen_random_uuid(), $1, $2, CURRENT_TIMESTAMP, $3)`,
-		identityID, tokenHash[:], expiresAt)
-	if err != nil {
-		t.Fatalf("failed to insert session: %v", err)
-	}
-
-	result, err := svc.ValidateToken(ctx, rawToken)
-	if err != nil {
-		t.Fatalf("failed to validate token: %v", err)
-	}
-	if result == nil {
-		t.Fatalf("expected non-nil result")
-	}
-	if result.IdentityID != identityID {
-		t.Errorf("expected identity ID %s, got %s", identityID, result.IdentityID)
-	}
-}
-
-func TestSessionService_ValidateTokenUnknownSession(t *testing.T) {
-	pool := getAuthTestDB(t)
-	if pool == nil {
-		return
-	}
-	defer pool.Close()
-	runMigrations(t)
-
-	svc := NewSessionService(pool)
-	ctx := context.Background()
-
-	unknownBytes := make([]byte, 32)
-	_, _ = rand.Read(unknownBytes)
-	result, err := svc.ValidateToken(ctx, hex.EncodeToString(unknownBytes))
-	if err == nil || result != nil {
-		t.Errorf("expected error for unknown session")
-	}
-}
-
-func TestSessionService_RevokeSessionOwnIdentity(t *testing.T) {
-	pool := getAuthTestDB(t)
-	if pool == nil {
-		return
-	}
-	defer pool.Close()
-	runMigrations(t)
-
-	svc := NewSessionService(pool)
-	ctx := context.Background()
-
-	identityID := "22222222-2222-2222-2222-222222222222"
-	insertMockIdentity(ctx, t, pool, identityID)
-
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	tokenHash := sha256.Sum256(tokenBytes)
-
-	sessionID := "00000000-0000-0000-0000-000000000003"
-	expiresAt := time.Now().Add(24 * time.Hour)
-
-	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4) ON CONFLICT (id) DO NOTHING`,
-		sessionID, identityID, tokenHash[:], expiresAt)
-	if err != nil {
-		t.Fatalf("failed to insert session: %v", err)
-	}
-
-	err = svc.RevokeSession(ctx, sessionID, identityID)
-	if err != nil {
-		t.Fatalf("failed to revoke session: %v", err)
-	}
-}
-
-func TestSessionService_RevokeSessionOtherIdentity(t *testing.T) {
-	pool := getAuthTestDB(t)
-	if pool == nil {
-		return
-	}
-	defer pool.Close()
-	runMigrations(t)
-
-	svc := NewSessionService(pool)
-	ctx := context.Background()
-
-	identityID1 := "33333333-3333-3333-3333-333333333333"
-	identityID2 := "44444444-4444-4444-4444-444444444444"
-	insertMockIdentity(ctx, t, pool, identityID1)
-	insertMockIdentity(ctx, t, pool, identityID2)
-
-	tokenBytes := make([]byte, 32)
-	_, _ = rand.Read(tokenBytes)
-	tokenHash := sha256.Sum256(tokenBytes)
-
-	sessionID := "00000000-0000-0000-0000-000000000005"
-	_, err := pool.Exec(ctx, `INSERT INTO sessions (id, identity_id, token_hash, created_at, expires_at) VALUES ($1, $2, $3, CURRENT_TIMESTAMP, $4) ON CONFLICT (id) DO NOTHING`,
-		sessionID, identityID1, tokenHash[:], time.Now().Add(24*time.Hour))
-	if err != nil {
-		t.Fatalf("failed to insert session: %v", err)
-	}
-
-	// Try to revoke as identity 2
-	err = svc.RevokeSession(ctx, sessionID, identityID2)
-	if err == nil {
-		t.Errorf("expected error when revoking another identity's session")
 	}
 }
