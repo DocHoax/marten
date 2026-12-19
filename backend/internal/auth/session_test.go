@@ -31,26 +31,31 @@ func validateTestDatabaseURL(rawURL, expectedSchema string) (string, error) {
 		return "", fmt.Errorf("unapproved host: %s", host)
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
-	if idx := strings.Index(dbName, "?"); idx != -1 {
-		dbName = dbName[:idx]
-	}
 	if dbName != "marten_test" {
 		return "", fmt.Errorf("invalid database name: %s", dbName)
 	}
 
-	q := u.Query()
-	searchPaths := q["search_path"]
-	if len(searchPaths) != 1 {
-		return "", fmt.Errorf("expected exactly 1 search_path parameter, got %d", len(searchPaths))
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("invalid query string: %w", err)
 	}
-	if searchPaths[0] != expectedSchema {
-		return "", fmt.Errorf("expected search_path=%s, got %s", expectedSchema, searchPaths[0])
+
+	searchPaths := q["search_path"]
+	if len(searchPaths) == 0 {
+		q.Set("search_path", expectedSchema)
+	} else if len(searchPaths) == 1 {
+		if searchPaths[0] != expectedSchema {
+			return "", fmt.Errorf("expected search_path=%s, got %s", expectedSchema, searchPaths[0])
+		}
+	} else {
+		return "", fmt.Errorf("expected at most 1 search_path parameter, got %d", len(searchPaths))
 	}
 
 	if q.Get("sslmode") == "" {
 		q.Set("sslmode", "disable")
-		u.RawQuery = q.Encode()
 	}
+
+	u.RawQuery = q.Encode()
 
 	if u.User == nil {
 		u.User = url.UserPassword("marten", "marten_dev_password")
@@ -73,6 +78,12 @@ func TestValidateTestDatabaseURL(t *testing.T) {
 			expectValid:    true,
 		},
 		{
+			name:           "Missing search_path gets added",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable",
+			expectedSchema: "auth_schema",
+			expectValid:    true,
+		},
+		{
 			name:           "Sub-database name rejected",
 			url:            "postgres://marten:pass@localhost:5432/marten_test_backup?sslmode=disable&search_path=auth_schema",
 			expectedSchema: "auth_schema",
@@ -91,14 +102,14 @@ func TestValidateTestDatabaseURL(t *testing.T) {
 			expectValid:    false,
 		},
 		{
-			name:           "Missing schema rejected",
-			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable",
+			name:           "Duplicate search_path rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema&search_path=server_schema",
 			expectedSchema: "auth_schema",
 			expectValid:    false,
 		},
 		{
-			name:           "Duplicate search_path rejected",
-			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema&search_path=server_schema",
+			name:           "Malformed query string rejected",
+			url:            "postgres://marten:pass@localhost:5432/marten_test?sslmode=disable&%zz",
 			expectedSchema: "auth_schema",
 			expectValid:    false,
 		},
@@ -120,20 +131,12 @@ func TestValidateTestDatabaseURL(t *testing.T) {
 func getAuthTestDB(t *testing.T) *pgxpool.Pool {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
 			u.User = url.UserPassword("marten", "marten_dev_password")
 			dbURL = u.String()
-		}
-	}
-
-	if !strings.Contains(dbURL, "search_path=") {
-		if strings.Contains(dbURL, "?") {
-			dbURL += "&search_path=auth_schema"
-		} else {
-			dbURL += "?search_path=auth_schema"
 		}
 	}
 
@@ -181,19 +184,12 @@ func getMigrationsPath() string {
 func runMigrations(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
-		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable&search_path=auth_schema"
+		dbURL = "postgres://marten:marten_dev_password@localhost:5432/marten_test?sslmode=disable"
 	} else {
 		u, err := url.Parse(dbURL)
 		if err == nil && u.User == nil {
 			u.User = url.UserPassword("marten", "marten_dev_password")
 			dbURL = u.String()
-		}
-	}
-	if !strings.Contains(dbURL, "search_path=") {
-		if strings.Contains(dbURL, "?") {
-			dbURL += "&search_path=auth_schema"
-		} else {
-			dbURL += "?search_path=auth_schema"
 		}
 	}
 
