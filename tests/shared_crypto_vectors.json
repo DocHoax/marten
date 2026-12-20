@@ -83,6 +83,36 @@
         "input": "Alice Smith",
         "valid": true,
         "error_category": "none"
+      },
+      {
+        "name": "exactly_64_ascii",
+        "input": "1234567890123456789012345678901234567890123456789012345678901234",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "65_ascii",
+        "input": "12345678901234567890123456789012345678901234567890123456789012345",
+        "valid": false,
+        "error_category": "length_limit"
+      },
+      {
+        "name": "exactly_64_utf8_bytes",
+        "input": "1234567890123456789012345678901234567890123456789012345678901234",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "exceeds_64_utf8_bytes_multi_byte",
+        "input": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+        "valid": false,
+        "error_category": "length_limit"
+      },
+      {
+        "name": "within_rune_limit_exceeds_byte_limit",
+        "input": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+        "valid": false,
+        "error_category": "length_limit"
       }
     ]
   }

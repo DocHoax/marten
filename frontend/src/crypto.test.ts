@@ -112,4 +112,9 @@ describe('Client Cryptographic Foundation & Serialization', () => {
       }
     }
   });
+
+  it('rejects unpaired UTF-16 surrogate code points in TypeScript runtime', () => {
+    expect(() => validateDisplayName('Alice\ud800')).toThrow();
+    expect(() => validateDisplayName('\udc00Bob')).toThrow();
+  });
 });
