@@ -4,12 +4,28 @@ export const NonceSize = 32;
 export const RegisterDomainSeparator = "marten-register-v1";
 export const AuthDomainSeparator = "marten-auth-v1";
 
+/**
+ * Validates that the provided Ed25519 public key is exactly 32 bytes.
+ */
 export function validatePublicKey(pubKey: Uint8Array): void {
   if (!(pubKey instanceof Uint8Array) || pubKey.length !== PublicKeySize) {
     throw new Error(`Invalid public key length: got ${pubKey?.length}, expected ${PublicKeySize}`);
   }
 }
 
+/**
+ * Validates that the provided Ed25519 private key/seed is exactly 32 bytes.
+ * NOTE: Secret key material must never be logged, persisted, or transmitted.
+ */
+export function validatePrivateKey(privateKey: Uint8Array): void {
+  if (!(privateKey instanceof Uint8Array) || privateKey.length !== PublicKeySize) {
+    throw new Error(`Invalid private key length: got ${privateKey?.length}, expected ${PublicKeySize}`);
+  }
+}
+
+/**
+ * Validates that the provided Ed25519 signature is exactly 64 bytes.
+ */
 export function validateSignature(sig: Uint8Array): void {
   if (!(sig instanceof Uint8Array) || sig.length !== SignatureSize) {
     throw new Error(`Invalid signature length: got ${sig?.length}, expected ${SignatureSize}`);
@@ -18,12 +34,11 @@ export function validateSignature(sig: Uint8Array): void {
 
 /**
  * Compares two byte slices for equality.
- * NOTE: Unlike timing-safe comparison primitives in specialized cryptographic libraries,
- * this JavaScript utility does not provide strict constant-time guarantees across all
- * V8 optimization passes. It should be used for data comparison where timing side-channel
- * resistance is not a strict security boundary, or where external timing protection is not mandated.
+ * NOTE: JavaScript and V8 runtimes cannot guarantee strict constant-time execution across
+ * all optimization passes and CPU architectures. This is an ordinary equality comparison
+ * and should not be relied upon as a strict cryptographic constant-time primitive against side-channel analysis.
  */
-export function constantTimeCompareBytes(x: Uint8Array, y: Uint8Array): boolean {
+export function compareBytes(x: Uint8Array, y: Uint8Array): boolean {
   if (!(x instanceof Uint8Array) || !(y instanceof Uint8Array) || x.length !== y.length) {
     return false;
   }
@@ -32,6 +47,58 @@ export function constantTimeCompareBytes(x: Uint8Array, y: Uint8Array): boolean 
     diff |= x[i] ^ y[i];
   }
   return diff === 0;
+}
+
+/**
+ * Generates a secure Ed25519 keypair using crypto.getRandomValues (never Math.random).
+ * Returns secret private key (32 bytes) and public key (32 bytes).
+ */
+export async function generateKeyPair(): Promise<{ privateKey: Uint8Array; publicKey: Uint8Array }> {
+  // Use @noble/ed25519 utils.randomPrivateKey which calls crypto.getRandomValues under the hood
+  const ed = await import('@noble/ed25519');
+  const privateKey = ed.utils.randomPrivateKey();
+  validatePrivateKey(privateKey);
+  const publicKey = await ed.getPublicKeyAsync(privateKey);
+  validatePublicKey(publicKey);
+  return { privateKey, publicKey };
+}
+
+/**
+ * Derives the Ed25519 public key (32 bytes) from a private key (32 bytes).
+ */
+export async function getPublicKey(privateKey: Uint8Array): Promise<Uint8Array> {
+  validatePrivateKey(privateKey);
+  const ed = await import('@noble/ed25519');
+  const publicKey = await ed.getPublicKeyAsync(privateKey);
+  validatePublicKey(publicKey);
+  return publicKey;
+}
+
+/**
+ * Signs a message/payload with an Ed25519 private key.
+ */
+export async function sign(payload: Uint8Array, privateKey: Uint8Array): Promise<Uint8Array> {
+  validatePrivateKey(privateKey);
+  if (!(payload instanceof Uint8Array)) {
+    throw new Error('Payload must be a Uint8Array');
+  }
+  const ed = await import('@noble/ed25519');
+  const signature = await ed.signAsync(payload, privateKey);
+  validateSignature(signature);
+  return signature;
+}
+
+/**
+ * Verifies an Ed25519 signature against a payload and public key.
+ */
+export async function verify(signature: Uint8Array, payload: Uint8Array, publicKey: Uint8Array): Promise<boolean> {
+  validateSignature(signature);
+  validatePublicKey(publicKey);
+  if (!(payload instanceof Uint8Array)) {
+    throw new Error('Payload must be a Uint8Array');
+  }
+  const ed = await import('@noble/ed25519');
+  return await ed.verifyAsync(signature, payload, publicKey);
 }
 
 export function validateDisplayName(displayName: string): boolean {

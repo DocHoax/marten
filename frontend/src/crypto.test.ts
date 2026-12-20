@@ -7,7 +7,12 @@ import {
   validateDisplayName,
   validatePublicKey,
   validateSignature,
-  constantTimeCompareBytes,
+  validatePrivateKey,
+  compareBytes,
+  generateKeyPair,
+  getPublicKey,
+  sign,
+  verify,
   PublicKeySize,
   SignatureSize
 } from './crypto';
@@ -49,69 +54,62 @@ describe('Client Cryptographic Foundation & Serialization', () => {
     expect(bytesToHex(payload)).toBe(v.expected_auth_hex);
   });
 
-  it('validates public key and signature lengths correctly', () => {
+  it('validates public key, private key, and signature lengths correctly', () => {
     expect(() => validatePublicKey(new Uint8Array(PublicKeySize))).not.toThrow();
     expect(() => validatePublicKey(new Uint8Array(10))).toThrow();
+
+    expect(() => validatePrivateKey(new Uint8Array(PublicKeySize))).not.toThrow();
+    expect(() => validatePrivateKey(new Uint8Array(15))).toThrow();
 
     expect(() => validateSignature(new Uint8Array(SignatureSize))).not.toThrow();
     expect(() => validateSignature(new Uint8Array(10))).toThrow();
   });
 
-  it('performs constant-time byte comparisons correctly', () => {
+  it('performs byte comparisons correctly', () => {
     const a = new Uint8Array([1, 2, 3, 4]);
     const b = new Uint8Array([1, 2, 3, 4]);
     const c = new Uint8Array([1, 2, 3, 5]);
     const d = new Uint8Array([1, 2, 3]);
 
-    expect(constantTimeCompareBytes(a, b)).toBe(true);
-    expect(constantTimeCompareBytes(a, c)).toBe(false);
-    expect(constantTimeCompareBytes(a, d)).toBe(false);
+    expect(compareBytes(a, b)).toBe(true);
+    expect(compareBytes(a, c)).toBe(false);
+    expect(compareBytes(a, d)).toBe(false);
   });
 
-  it('enforces display name NFC normalization and policy rules (adversarial cases)', () => {
-    expect(validateDisplayName('Alice')).toBe(true);
-    expect(validateDisplayName('Café')).toBe(true);
+  it('generates cryptographic keypairs securely and derives public keys', async () => {
+    const kp = await generateKeyPair();
+    expect(kp.privateKey.length).toBe(PublicKeySize);
+    expect(kp.publicKey.length).toBe(PublicKeySize);
 
-    // Non-NFC string vs NFC normalized
-    const nonNfc = 'e\u0301'; // e + combining acute accent
-    const nfc = 'é';
-    expect(() => validateDisplayName(nonNfc)).toThrow();
-    expect(validateDisplayName(nfc)).toBe(true);
-
-    // Whitespace leading/trailing
-    expect(() => validateDisplayName(' Alice')).toThrow();
-    expect(() => validateDisplayName('Alice ')).toThrow();
-
-    // Forbidden characters / zero width / directional
-    expect(() => validateDisplayName('Alice\u200b')).toThrow();
-    expect(() => validateDisplayName('Alice\u200e')).toThrow();
-
-    // Lone surrogates (unpaired UTF-16 surrogates)
-    expect(() => validateDisplayName('Alice\ud800')).toThrow();
-    expect(() => validateDisplayName('\udc00Bob')).toThrow();
-
-    // Supplementary plane characters (valid emoji)
-    expect(validateDisplayName('Alice🚀')).toBe(true);
+    const derivedPub = await getPublicKey(kp.privateKey);
+    expect(compareBytes(derivedPub, kp.publicKey)).toBe(true);
   });
 
-  it('generates and verifies Ed25519 signatures successfully (interoperability)', async () => {
-    const privKey = ed.utils.randomPrivateKey();
-    const pubKey = await ed.getPublicKeyAsync(privKey);
+  it('signs and verifies payloads using high-level crypto API', async () => {
+    const kp = await generateKeyPair();
+    const payload = serializeRegistrationPayload(fixedNonce, kp.publicKey, 'Alice');
+    const signature = await sign(payload, kp.privateKey);
+    expect(signature.length).toBe(SignatureSize);
 
-    expect(pubKey.length).toBe(PublicKeySize);
-
-    const payload = serializeRegistrationPayload(fixedNonce, pubKey, 'TestUser');
-    const sig = await ed.signAsync(payload, privKey);
-
-    expect(sig.length).toBe(SignatureSize);
-
-    const isValid = await ed.verifyAsync(sig, payload, pubKey);
+    const isValid = await verify(signature, payload, kp.publicKey);
     expect(isValid).toBe(true);
 
-    // Modify payload and verify failure
-    const modifiedPayload = new Uint8Array(payload);
-    modifiedPayload[0] ^= 0xFF;
-    const isValidModified = await ed.verifyAsync(sig, modifiedPayload, pubKey);
-    expect(isValidModified).toBe(false);
+    // Tampered payload
+    const tamperedPayload = new Uint8Array(payload);
+    tamperedPayload[0] ^= 0xFF;
+    const isValidTampered = await verify(signature, tamperedPayload, kp.publicKey);
+    expect(isValidTampered).toBe(false);
+  });
+
+  it('enforces display name NFC normalization and policy rules against shared adversarial vectors', () => {
+    const vectors = v.adversarial_unicode_vectors;
+    for (const vector of vectors) {
+      if (vector.valid) {
+        expect(() => validateDisplayName(vector.input)).not.toThrow();
+        expect(validateDisplayName(vector.input)).toBe(true);
+      } else {
+        expect(() => validateDisplayName(vector.input)).toThrow();
+      }
+    }
   });
 });

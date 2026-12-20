@@ -10,6 +10,74 @@
     "interop_seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
     "interop_pub_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
     "interop_reg_sig_hex": "f2c252fc4ec46df8088a6dedafe4835798e4b17c861e45ca12070408c8154fa9fb1362be4cf117e3f0ab17f1631c73d352f37aabd9e74e615e61334411643e0f",
-    "interop_auth_sig_hex": "3be6f033e2547db192e54a685f72cea3b24f45d36b021be96e27b68b59996e70afd000901a442d680da1c50d8ba7b4fbc3804e089772e24a2943fe56f086df08"
+    "interop_auth_sig_hex": "3be6f033e2547db192e54a685f72cea3b24f45d36b021be96e27b68b59996e70afd000901a442d680da1c50d8ba7b4fbc3804e089772e24a2943fe56f086df08",
+    "adversarial_unicode_vectors": [
+      {
+        "name": "non_nfc_combining_acute",
+        "input": "e\u0301",
+        "valid": false,
+        "error_category": "nfc_normalization"
+      },
+      {
+        "name": "nfc_precomposed",
+        "input": "é",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "leading_whitespace",
+        "input": " Alice",
+        "valid": false,
+        "error_category": "whitespace_boundary"
+      },
+      {
+        "name": "trailing_whitespace",
+        "input": "Alice ",
+        "valid": false,
+        "error_category": "whitespace_boundary"
+      },
+      {
+        "name": "zero_width_space",
+        "input": "Alice\u200b",
+        "valid": false,
+        "error_category": "zero_width_format"
+      },
+      {
+        "name": "left_to_right_mark",
+        "input": "Alice\u200e",
+        "valid": false,
+        "error_category": "directional_format"
+      },
+      {
+        "name": "unpaired_high_surrogate",
+        "input": "Alice\ud800",
+        "valid": false,
+        "error_category": "unpaired_surrogate"
+      },
+      {
+        "name": "unpaired_low_surrogate",
+        "input": "\udc00Bob",
+        "valid": false,
+        "error_category": "unpaired_surrogate"
+      },
+      {
+        "name": "supplementary_plane_emoji",
+        "input": "Alice🚀",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "control_character_cc",
+        "input": "Alice\u0007",
+        "valid": false,
+        "error_category": "control_character"
+      },
+      {
+        "name": "format_character_cf",
+        "input": "Alice\u00ad",
+        "valid": false,
+        "error_category": "format_character"
+      }
+    ]
   }
 }
