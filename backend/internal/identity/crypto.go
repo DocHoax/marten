@@ -197,13 +197,6 @@ func ValidateDisplayName(displayName string) (bool, error) {
 	runes := []rune(displayName)
 	runeCount := len(runes)
 
-	// Check for unpaired surrogate code points (U+D800 to U+DFFF)
-	for _, r := range runes {
-		if r >= 0xD800 && r <= 0xDFFF {
-			return false, fmt.Errorf("display name contains invalid surrogate code point")
-		}
-	}
-
 	nameBytes := []byte(displayName)
 	if runeCount > 64 || len(nameBytes) > 64 {
 		return false, fmt.Errorf("display name exceeds 64 characters or bytes")

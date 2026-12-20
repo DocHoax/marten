@@ -103,6 +103,18 @@
         "error_category": "none"
       },
       {
+        "name": "exactly_64_bytes_multibyte",
+        "input": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "sixteen_emojis_exactly_64_bytes",
+        "input": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
         "name": "exceeds_64_utf8_bytes_multi_byte",
         "input": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
         "valid": false,
