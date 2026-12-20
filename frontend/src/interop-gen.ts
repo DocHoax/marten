@@ -5,7 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 ed.etc.sha512Sync = (...m: Uint8Array[]) => sha512(ed.etc.concatBytes(...m));
-ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync(...m);
+ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync!(...m);
 
 function hexToBytes(hex: string): Uint8Array {
   return new Uint8Array(
