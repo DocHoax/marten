@@ -104,7 +104,7 @@
       },
       {
         "name": "exactly_64_bytes_multibyte",
-        "input": "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd",
+        "input": "ééééééééééééééééééééééééééééééé2",
         "valid": true,
         "error_category": "none"
       },
