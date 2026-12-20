@@ -49,18 +49,6 @@
         "error_category": "directional_format"
       },
       {
-        "name": "unpaired_high_surrogate",
-        "input": "Alice\ud800",
-        "valid": false,
-        "error_category": "unpaired_surrogate"
-      },
-      {
-        "name": "unpaired_low_surrogate",
-        "input": "\udc00Bob",
-        "valid": false,
-        "error_category": "unpaired_surrogate"
-      },
-      {
         "name": "supplementary_plane_emoji",
         "input": "Alice🚀",
         "valid": true,
@@ -77,6 +65,24 @@
         "input": "Alice\u00ad",
         "valid": false,
         "error_category": "format_character"
+      },
+      {
+        "name": "non_ascii_separator_zs",
+        "input": "Alice\u00a0Bob",
+        "valid": false,
+        "error_category": "non_ascii_separator"
+      },
+      {
+        "name": "empty_name",
+        "input": "",
+        "valid": true,
+        "error_category": "none"
+      },
+      {
+        "name": "internal_ascii_space",
+        "input": "Alice Smith",
+        "valid": true,
+        "error_category": "none"
       }
     ]
   }

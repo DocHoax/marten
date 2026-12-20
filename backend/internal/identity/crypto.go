@@ -34,9 +34,6 @@ const (
 // ---------------------------------------------------------------------------
 
 // ValidatePublicKey verifies that the provided public key slice is exactly 32 bytes.
-// Note: This validates length and structural slice bounds only; mathematical curve point
-// validation (such as ensuring the point is on the Ed25519 curve and of prime order) is handled
-// during standard library ed25519.Verify operations.
 func ValidatePublicKey(pubKey []byte) error {
 	if len(pubKey) != PublicKeySize {
 		return fmt.Errorf("invalid public key length: got %d bytes, expected %d", len(pubKey), PublicKeySize)
@@ -66,11 +63,6 @@ func ConstantTimeCompareBytes(x, y []byte) bool {
 // ---------------------------------------------------------------------------
 
 // SerializeRegistrationPayload constructs the canonical byte sequence for registration:
-// 1. Length-prefixed domain separator: "marten-register-v1" (1-byte length prefix + 18 UTF-8 bytes).
-// 2. Registration nonce: exactly 32 bytes.
-// 3. Ed25519 public key: exactly 32 bytes.
-// 4. Display-name byte length: unsigned 16-bit big-endian integer.
-// 5. Display name: UTF-8 bytes.
 func SerializeRegistrationPayload(nonce []byte, pubKey []byte, displayName string) ([]byte, error) {
 	if len(nonce) != NonceSize {
 		return nil, fmt.Errorf("invalid nonce length: got %d, expected %d", len(nonce), NonceSize)
@@ -85,7 +77,6 @@ func SerializeRegistrationPayload(nonce []byte, pubKey []byte, displayName strin
 		return nil, errors.New("display name must be NFC normalized")
 	}
 
-	// Validate display name according to Marten policy
 	if _, err := ValidateDisplayName(displayName); err != nil {
 		return nil, err
 	}
@@ -133,7 +124,6 @@ func VerifyRegistrationSignature(pubKey []byte, nonce []byte, displayName string
 // ---------------------------------------------------------------------------
 
 // SerializeAuthPayload constructs the canonical byte sequence for authentication:
-// challenge_bytes || "marten-auth-v1" || public_key_bytes
 func SerializeAuthPayload(challenge []byte, pubKey []byte) ([]byte, error) {
 	if len(challenge) != NonceSize {
 		return nil, fmt.Errorf("invalid challenge length: got %d, expected %d", len(challenge), NonceSize)
@@ -177,12 +167,10 @@ func VerifyAuthSignature(pubKey []byte, challenge []byte, signature []byte) (boo
 // ---------------------------------------------------------------------------
 
 // GenerateNonce generates a cryptographically secure 32-byte nonce or challenge using crypto/rand.
-// Returns an error if entropy generation fails.
 func GenerateNonce() ([]byte, error) {
 	return generateNonceFromReader(rand.Reader)
 }
 
-// generateNonceFromReader is an internal helper that generates a 32-byte nonce using the provided io.Reader.
 func generateNonceFromReader(r io.Reader) ([]byte, error) {
 	if r == nil {
 		return nil, errors.New("entropy reader cannot be nil")
@@ -209,6 +197,13 @@ func ValidateDisplayName(displayName string) (bool, error) {
 	runes := []rune(displayName)
 	runeCount := len(runes)
 
+	// Check for unpaired surrogate code points (U+D800 to U+DFFF)
+	for _, r := range runes {
+		if r >= 0xD800 && r <= 0xDFFF {
+			return false, fmt.Errorf("display name contains invalid surrogate code point")
+		}
+	}
+
 	nameBytes := []byte(displayName)
 	if runeCount > 64 || len(nameBytes) > 64 {
 		return false, fmt.Errorf("display name exceeds 64 characters or bytes")
@@ -226,9 +221,6 @@ func ValidateDisplayName(displayName string) (bool, error) {
 	}
 
 	for _, r := range runes {
-		if r >= 0xD800 && r <= 0xDFFF {
-			return false, fmt.Errorf("display name contains invalid surrogate code point")
-		}
 		if isControl(r) || isCc(r) || isCf(r) {
 			return false, fmt.Errorf("display name contains forbidden control or format characters")
 		}

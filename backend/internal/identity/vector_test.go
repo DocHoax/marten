@@ -11,20 +11,28 @@ import (
 	"testing"
 )
 
+type AdversarialUnicodeVector struct {
+	Name          string `json:"name"`
+	Input         string `json:"input"`
+	Valid         bool   `json:"valid"`
+	ErrorCategory string `json:"error_category"`
+}
+
 // SharedCryptoVectors defines the structure of tests/shared_crypto_vectors.json
 type SharedCryptoVectors struct {
 	SharedVectors struct {
-		FixedNonceHex     string `json:"fixed_nonce_hex"`
-		FixedPubKeyHex    string `json:"fixed_pub_key_hex"`
-		DisplayName       string `json:"display_name"`
-		DisplayNameAlice2 string `json:"display_name_alice2"`
-		ExpectedRegHex    string `json:"expected_reg_hex"`
-		ExpectedAlice2Hex string `json:"expected_alice2_hex"`
-		ExpectedAuthHex   string `json:"expected_auth_hex"`
-		InteropSeedHex    string `json:"interop_seed_hex"`
-		InteropPubKeyHex  string `json:"interop_pub_key_hex"`
-		InteropRegSigHex  string `json:"interop_reg_sig_hex"`
-		InteropAuthSigHex string `json:"interop_auth_sig_hex"`
+		FixedNonceHex             string                     `json:"fixed_nonce_hex"`
+		FixedPubKeyHex            string                     `json:"fixed_pub_key_hex"`
+		DisplayName               string                     `json:"display_name"`
+		DisplayNameAlice2         string                     `json:"display_name_alice2"`
+		ExpectedRegHex            string                     `json:"expected_reg_hex"`
+		ExpectedAlice2Hex         string                     `json:"expected_alice2_hex"`
+		ExpectedAuthHex           string                     `json:"expected_auth_hex"`
+		InteropSeedHex            string                     `json:"interop_seed_hex"`
+		InteropPubKeyHex          string                     `json:"interop_pub_key_hex"`
+		InteropRegSigHex          string                     `json:"interop_reg_sig_hex"`
+		InteropAuthSigHex         string                     `json:"interop_auth_sig_hex"`
+		AdversarialUnicodeVectors []AdversarialUnicodeVector `json:"adversarial_unicode_vectors"`
 	} `json:"shared_vectors"`
 }
 
@@ -192,5 +200,23 @@ func TestSharedCryptoVectors_ConsumptionAndInterop(t *testing.T) {
 	validCrossDomain, _ := VerifyAuthSignature(pubKeyDerived, fixedNonce, interopRegSig)
 	if validCrossDomain {
 		t.Errorf("security flaw: Go accepted registration signature as authentication signature (cross-domain failure)")
+	}
+}
+
+func TestSharedCryptoVectors_AdversarialUnicode(t *testing.T) {
+	vectors := loadSharedVectors(t)
+	for _, vec := range vectors.SharedVectors.AdversarialUnicodeVectors {
+		t.Run(vec.Name, func(t *testing.T) {
+			valid, err := ValidateDisplayName(vec.Input)
+			if vec.Valid {
+				if err != nil || !valid {
+					t.Errorf("expected vector %q (input: %q) to be valid, but got valid=%v, err=%v", vec.Name, vec.Input, valid, err)
+				}
+			} else {
+				if err == nil && valid {
+					t.Errorf("expected vector %q (input: %q) to be rejected by display name policy, but it passed", vec.Name, vec.Input)
+				}
+			}
+		})
 	}
 }
