@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run src/crypto.test.ts src/__tests__/App.test.tsx"
+    "test": "vitest run src/crypto.test.ts src/__tests__/App.test.tsx src/vault/__tests__/vault.test.ts"
   },
   "dependencies": {
     "@noble/ed25519": "2.2.2",
