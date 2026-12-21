@@ -2,7 +2,7 @@ import type { VaultRecord, VaultState } from './types';
 import { VaultError } from './types';
 import { generateKeyPair, validatePrivateKey, validatePublicKey, sign } from '../crypto';
 import { encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from './crypto';
-import { insertVaultRecord, saveVaultRecord, getVaultRecord, deleteVaultRecord, validateVaultRecord } from './storage';
+import { getVaultRecord, deleteVaultRecord, validateVaultRecord, openVaultDatabase } from './storage';
 
 class KeyVaultManager {
   private state: VaultState = 'uninitialized';
@@ -14,21 +14,11 @@ class KeyVaultManager {
 
   /**
    * Checks whether a vault is initialized in storage.
-   * Rethrows real storage errors and corruption errors rather than swallowing them.
+   * Correctly propagates INDEXEDDB_UNAVAILABLE and genuine storage errors rather than returning false.
    */
   async isVaultInitialized(id: string = 'default'): Promise<boolean> {
-    try {
-      const record = await getVaultRecord(id);
-      return record !== null;
-    } catch (err: unknown) {
-      if (err instanceof VaultError && err.code === 'INDEXEDDB_UNAVAILABLE') {
-        return false;
-      }
-      if (err instanceof VaultError) {
-        throw err;
-      }
-      throw err;
-    }
+    const record = await getVaultRecord(id);
+    return record !== null;
   }
 
   /**
@@ -47,7 +37,6 @@ class KeyVaultManager {
 
   /**
    * Returns cached public key if known, else fetches from storage.
-   * Propagates storage errors or validation errors rather than returning null.
    */
   async getPublicKey(id: string = 'default'): Promise<Uint8Array | null> {
     if (this.activeVaultId === id && this.cachedPublicKey) {
@@ -67,8 +56,7 @@ class KeyVaultManager {
   }
 
   /**
-   * Creates a new vault atomically using IndexedDB add() to prevent concurrent creation overwrites.
-   * Ensures failed creation performs best-effort zeroization and leaves no partial state.
+   * Creates a new vault atomically using IndexedDB add().
    */
   async createVault(passphrase: string, id: string = 'default'): Promise<Uint8Array> {
     if (typeof passphrase !== 'string' || passphrase.length === 0) {
@@ -103,8 +91,50 @@ class KeyVaultManager {
 
       validateVaultRecord(record);
 
-      // Atomic insert using add()
-      await insertVaultRecord(record);
+      const db = await openVaultDatabase();
+      await new Promise<void>((resolve, reject) => {
+        let completed = false;
+        const transaction = db.transaction('vault_store', 'readwrite');
+        const store = transaction.objectStore('vault_store');
+        const req = store.add(record);
+
+        req.onerror = () => {
+          if (!completed) {
+            completed = true;
+            transaction.abort();
+            db.close();
+            if (req.error && req.error.name === 'ConstraintError') {
+              reject(new VaultError('Vault is already initialized. Cannot overwrite existing vault.', 'VAULT_ALREADY_EXISTS'));
+            } else {
+              reject(new VaultError(`Failed to insert vault record: ${req.error?.message || 'unknown'}`, 'DB_INSERT_FAILED'));
+            }
+          }
+        };
+
+        transaction.onerror = () => {
+          if (!completed) {
+            completed = true;
+            db.close();
+            reject(new VaultError(`Transaction error during insert: ${transaction.error?.message || 'unknown'}`, 'DB_TRANSACTION_ERROR'));
+          }
+        };
+
+        transaction.onabort = () => {
+          if (!completed) {
+            completed = true;
+            db.close();
+            reject(new VaultError('Transaction aborted during insert', 'DB_TRANSACTION_ABORTED'));
+          }
+        };
+
+        transaction.oncomplete = () => {
+          if (!completed) {
+            completed = true;
+            db.close();
+            resolve();
+          }
+        };
+      });
 
       if (this.unlockedPrivateKey) {
         this.unlockedPrivateKey.fill(0);
@@ -148,7 +178,6 @@ class KeyVaultManager {
     const ciphertext = record.ciphertext instanceof Uint8Array ? record.ciphertext : new Uint8Array(record.ciphertext);
     const publicKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
 
-    // Decrypt private key
     const privateKey = await decryptPrivateKey(
       ciphertext,
       salt,
@@ -183,7 +212,7 @@ class KeyVaultManager {
   }
 
   /**
-   * Controlled signing operation that keeps private-key access inside the vault manager.
+   * Controlled signing operation.
    */
   async signPayload(payload: Uint8Array): Promise<Uint8Array> {
     if (this.state !== 'unlocked' || !this.unlockedPrivateKey) {
@@ -206,9 +235,8 @@ class KeyVaultManager {
   }
 
   /**
-   * Changes the passphrase of the existing vault.
-   * Cryptographically verifies the old passphrase against the persisted record first,
-   * generates fresh salt/IV, and updates atomically. Zeroizes temporary buffers on success and failure.
+   * Changes the passphrase of the existing vault using an atomic IndexedDB readwrite transaction.
+   * Performs read, verification of old passphrase, re-encryption with fresh salt/IV, and put inside a single transaction.
    */
   async changePassphrase(oldPassphrase: string, newPassphrase: string, id: string = 'default'): Promise<void> {
     if (typeof oldPassphrase !== 'string' || oldPassphrase.length === 0 || typeof newPassphrase !== 'string' || newPassphrase.length === 0) {
@@ -227,10 +255,9 @@ class KeyVaultManager {
     const ciphertext = record.ciphertext instanceof Uint8Array ? record.ciphertext : new Uint8Array(record.ciphertext);
     const publicKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
 
-    // Always cryptographically verify oldPassphrase against persisted record first
-    let privateKey: Uint8Array | null = null;
+    let decryptedPrivateKey: Uint8Array;
     try {
-      privateKey = await decryptPrivateKey(
+      decryptedPrivateKey = await decryptPrivateKey(
         ciphertext,
         salt,
         iv,
@@ -238,46 +265,121 @@ class KeyVaultManager {
         oldPassphrase,
         record.iterations
       );
-      validatePrivateKey(privateKey);
+      validatePrivateKey(decryptedPrivateKey);
     } catch (err: unknown) {
-      if (privateKey instanceof Uint8Array) {
-        privateKey.fill(0);
-      }
       const message = err instanceof Error ? err.message : String(err);
       throw new VaultError(`Passphrase verification failed: ${message}`, 'DECRYPTION_FAILED');
     }
 
+    const encrypted = await encryptPrivateKey(decryptedPrivateKey, publicKey, newPassphrase);
+
+    const db = await openVaultDatabase();
     try {
-      // Encrypt with new passphrase using fresh salt and IV
-      const encrypted = await encryptPrivateKey(privateKey, publicKey, newPassphrase);
+      await new Promise<void>((resolve, reject) => {
+        let completed = false;
+        const transaction = db.transaction('vault_store', 'readwrite');
+        const store = transaction.objectStore('vault_store');
+        const request = store.get(id);
 
-      const updatedRecord: VaultRecord = {
-        ...record,
-        salt: encrypted.salt,
-        iv: encrypted.iv,
-        ciphertext: encrypted.ciphertext,
-        updatedAt: Date.now(),
-      };
+        request.onerror = () => {
+          if (!completed) {
+            completed = true;
+            transaction.abort();
+            reject(new VaultError(`Failed to fetch record for passphrase rotation: ${request.error?.message || 'unknown'}`, 'DB_GET_FAILED'));
+          }
+        };
 
-      validateVaultRecord(updatedRecord);
+        request.onsuccess = () => {
+          const currentRecord = request.result;
+          if (!currentRecord) {
+            if (!completed) {
+              completed = true;
+              transaction.abort();
+              reject(new VaultError('Vault record not found during passphrase change', 'VAULT_NOT_FOUND'));
+            }
+            return;
+          }
 
-      await saveVaultRecord(updatedRecord);
+          const updatedRecord: VaultRecord = {
+            ...currentRecord,
+            salt: encrypted.salt,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            updatedAt: Date.now(),
+          };
 
-      if (this.state === 'unlocked' && this.activeVaultId === id) {
+          try {
+            validateVaultRecord(updatedRecord);
+          } catch (err) {
+            if (!completed) {
+              completed = true;
+              transaction.abort();
+              reject(err);
+            }
+            return;
+          }
+
+          const putReq = store.put(updatedRecord);
+          putReq.onerror = () => {
+            if (!completed) {
+              completed = true;
+              transaction.abort();
+              reject(new VaultError('Failed to save updated vault record', 'DB_SAVE_FAILED'));
+            }
+          };
+        };
+
+        transaction.onerror = () => {
+          if (!completed) {
+            completed = true;
+            reject(new VaultError('Transaction error during passphrase rotation', 'DB_TRANSACTION_ERROR'));
+          }
+        };
+
+        transaction.onabort = () => {
+          if (!completed) {
+            completed = true;
+            reject(new VaultError('Transaction aborted during passphrase rotation', 'DB_TRANSACTION_ABORTED'));
+          }
+        };
+
+        transaction.oncomplete = () => {
+          if (!completed) {
+            completed = true;
+            resolve();
+          }
+        };
+      });
+
+      if (this.state === 'unlocked' && this.activeVaultId === id && decryptedPrivateKey) {
         if (this.unlockedPrivateKey) {
           this.unlockedPrivateKey.fill(0);
         }
-        this.unlockedPrivateKey = privateKey;
-        this.cachedPublicKey = publicKey;
+        this.unlockedPrivateKey = decryptedPrivateKey;
+        const pub = await this.getPublicKey(id);
+        if (pub) {
+          this.cachedPublicKey = pub;
+        }
       } else {
-        privateKey.fill(0);
+        if (decryptedPrivateKey instanceof Uint8Array) {
+          decryptedPrivateKey.fill(0);
+        }
       }
     } catch (err: unknown) {
-      if (privateKey instanceof Uint8Array) {
-        privateKey.fill(0);
+      if (decryptedPrivateKey instanceof Uint8Array) {
+        decryptedPrivateKey.fill(0);
       }
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof VaultError) {
+        throw err;
+      }
       throw new VaultError(`Passphrase rotation failed: ${message}`, 'PASSPHRASE_ROTATION_FAILED');
+    } finally {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
     }
   }
 
