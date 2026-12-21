@@ -19,6 +19,11 @@ export function openVaultDatabase(): Promise<IDBDatabase> {
       reject(new VaultError(`Failed to open IndexedDB: ${request.error?.message || 'unknown error'}`, 'DB_OPEN_FAILED'));
     };
 
+    request.onblocked = () => {
+      // Handle blocked upgrade scenarios
+      reject(new VaultError('IndexedDB open blocked by another open connection', 'DB_OPEN_BLOCKED'));
+    };
+
     request.onupgradeneeded = (event) => {
       const db = (event.target as IDBOpenDBRequest).result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
@@ -76,7 +81,7 @@ export function validateVaultRecord(record: VaultRecord): void {
 }
 
 /**
- * Saves or updates a vault record using transaction completion and put().
+ * Saves or updates a vault record using transaction completion guarantee.
  */
 export async function saveVaultRecord(record: VaultRecord): Promise<void> {
   validateVaultRecord(record);
@@ -137,7 +142,6 @@ export async function insertVaultRecord(record: VaultRecord): Promise<void> {
       if (!completed) {
         completed = true;
         db.close();
-        // Check if constraint error / already exists
         if (request.error && request.error.name === 'ConstraintError') {
           reject(new VaultError('Vault is already initialized. Cannot overwrite existing vault.', 'VAULT_ALREADY_EXISTS'));
         } else {
@@ -173,12 +177,13 @@ export async function insertVaultRecord(record: VaultRecord): Promise<void> {
 }
 
 /**
- * Retrieves a vault record by ID with full transaction lifecycle handling and validation.
+ * Retrieves a vault record by ID. Resolves ONLY upon transaction completion.
  */
 export async function getVaultRecord(id: string = 'default'): Promise<VaultRecord | null> {
   const db = await openVaultDatabase();
   return new Promise((resolve, reject) => {
     let completed = false;
+    let recordResult: VaultRecord | null = null;
     const transaction = db.transaction(STORE_NAME, 'readonly');
     const store = transaction.objectStore(STORE_NAME);
     const request = store.get(id);
@@ -188,6 +193,21 @@ export async function getVaultRecord(id: string = 'default'): Promise<VaultRecor
         completed = true;
         db.close();
         reject(new VaultError(`Failed to retrieve vault record: ${request.error?.message || 'unknown error'}`, 'DB_GET_FAILED'));
+      }
+    };
+
+    request.onsuccess = () => {
+      recordResult = request.result || null;
+      if (recordResult) {
+        try {
+          validateVaultRecord(recordResult);
+        } catch (err) {
+          if (!completed) {
+            completed = true;
+            db.close();
+            reject(err);
+          }
+        }
       }
     };
 
@@ -207,24 +227,11 @@ export async function getVaultRecord(id: string = 'default'): Promise<VaultRecor
       }
     };
 
-    request.onsuccess = () => {
-      const record = request.result;
-      if (record) {
-        try {
-          validateVaultRecord(record);
-        } catch (err) {
-          if (!completed) {
-            completed = true;
-            db.close();
-            reject(err);
-            return;
-          }
-        }
-      }
+    transaction.oncomplete = () => {
       if (!completed) {
         completed = true;
         db.close();
-        resolve(record || null);
+        resolve(recordResult);
       }
     };
   });

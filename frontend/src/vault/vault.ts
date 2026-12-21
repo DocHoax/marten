@@ -2,7 +2,7 @@ import type { VaultRecord, VaultState } from './types';
 import { VaultError } from './types';
 import { generateKeyPair, validatePrivateKey, validatePublicKey, sign } from '../crypto';
 import { encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from './crypto';
-import { saveVaultRecord, insertVaultRecord, getVaultRecord, deleteVaultRecord, validateVaultRecord } from './storage';
+import { insertVaultRecord, saveVaultRecord, getVaultRecord, deleteVaultRecord, validateVaultRecord } from './storage';
 
 class KeyVaultManager {
   private state: VaultState = 'uninitialized';
@@ -14,7 +14,7 @@ class KeyVaultManager {
 
   /**
    * Checks whether a vault is initialized in storage.
-   * Rethrows real storage errors rather than swallowing them, except connection unavailable.
+   * Rethrows real storage errors and corruption errors rather than swallowing them.
    */
   async isVaultInitialized(id: string = 'default'): Promise<boolean> {
     try {
@@ -24,7 +24,6 @@ class KeyVaultManager {
       if (err instanceof VaultError && err.code === 'INDEXEDDB_UNAVAILABLE') {
         return false;
       }
-      // If it's a validation error or corruption error, the vault exists but is corrupted
       if (err instanceof VaultError) {
         throw err;
       }
@@ -47,76 +46,86 @@ class KeyVaultManager {
   }
 
   /**
-   * Returns cached public key if unlocked or known, else fetches from storage.
+   * Returns cached public key if known, else fetches from storage.
+   * Propagates storage errors or validation errors rather than returning null.
    */
   async getPublicKey(id: string = 'default'): Promise<Uint8Array | null> {
     if (this.activeVaultId === id && this.cachedPublicKey) {
       return new Uint8Array(this.cachedPublicKey);
     }
-    try {
-      const record = await getVaultRecord(id);
-      if (record && record.publicKey) {
-        const pubKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
-        validatePublicKey(pubKey);
-        if (this.activeVaultId === id) {
-          this.cachedPublicKey = pubKey;
-        }
-        return new Uint8Array(pubKey);
-      }
-    } catch (err: unknown) {
-      if (err instanceof VaultError) {
-        throw err;
-      }
+    const record = await getVaultRecord(id);
+    if (!record) {
+      return null;
     }
-    return null;
+    validateVaultRecord(record);
+    const pubKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
+    validatePublicKey(pubKey);
+    if (this.activeVaultId === id) {
+      this.cachedPublicKey = pubKey;
+    }
+    return new Uint8Array(pubKey);
   }
 
   /**
    * Creates a new vault atomically using IndexedDB add() to prevent concurrent creation overwrites.
+   * Ensures failed creation performs best-effort zeroization and leaves no partial state.
    */
   async createVault(passphrase: string, id: string = 'default'): Promise<Uint8Array> {
     if (typeof passphrase !== 'string' || passphrase.length === 0) {
       throw new VaultError('Passphrase cannot be empty', 'INVALID_PASSPHRASE');
     }
 
-    // Generate fresh Ed25519 keypair first before database transaction
-    const { privateKey, publicKey } = await generateKeyPair();
-    validatePrivateKey(privateKey);
-    validatePublicKey(publicKey);
+    let privateKey: Uint8Array | null = null;
+    try {
+      const kp = await generateKeyPair();
+      privateKey = kp.privateKey;
+      const publicKey = kp.publicKey;
 
-    // Encrypt private key
-    const { salt, iv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
+      validatePrivateKey(privateKey);
+      validatePublicKey(publicKey);
 
-    const now = Date.now();
-    const record: VaultRecord = {
-      id,
-      version: 1,
-      algorithm: 'aes-256-gcm',
-      kdf: 'pbkdf2-hmac-sha256',
-      iterations: PBKDF2_ITERATIONS,
-      salt,
-      iv,
-      ciphertext,
-      publicKey,
-      createdAt: now,
-      updatedAt: now,
-    };
+      const { salt, iv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
 
-    validateVaultRecord(record);
+      const now = Date.now();
+      const record: VaultRecord = {
+        id,
+        version: 1,
+        algorithm: 'aes-256-gcm',
+        kdf: 'pbkdf2-hmac-sha256',
+        iterations: PBKDF2_ITERATIONS,
+        salt,
+        iv,
+        ciphertext,
+        publicKey,
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    // Atomic insert using add()
-    await insertVaultRecord(record);
+      validateVaultRecord(record);
 
-    // Automatically unlock upon successful creation
-    if (this.unlockedPrivateKey) {
-      this.unlockedPrivateKey.fill(0);
+      // Atomic insert using add()
+      await insertVaultRecord(record);
+
+      if (this.unlockedPrivateKey) {
+        this.unlockedPrivateKey.fill(0);
+      }
+      this.unlockedPrivateKey = privateKey;
+      this.cachedPublicKey = publicKey;
+      this.activeVaultId = id;
+      this.state = 'unlocked';
+
+      return new Uint8Array(publicKey);
+    } catch (err: unknown) {
+      if (privateKey instanceof Uint8Array) {
+        privateKey.fill(0);
+      }
+      this.lockVault();
+      const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof VaultError) {
+        throw err;
+      }
+      throw new VaultError(`Vault creation failed: ${message}`, 'VAULT_CREATION_FAILED');
     }
-    this.unlockedPrivateKey = privateKey;
-    this.cachedPublicKey = publicKey;
-    this.activeVaultId = id;
-    this.state = 'unlocked';
-
-    return new Uint8Array(publicKey);
   }
 
   /**
@@ -175,7 +184,6 @@ class KeyVaultManager {
 
   /**
    * Controlled signing operation that keeps private-key access inside the vault manager.
-   * Prevents exposing the raw internal private key buffer directly to callers.
    */
   async signPayload(payload: Uint8Array): Promise<Uint8Array> {
     if (this.state !== 'unlocked' || !this.unlockedPrivateKey) {
@@ -188,10 +196,7 @@ class KeyVaultManager {
   }
 
   /**
-   * Returns a cloned copy of the unlocked private key for legacy callers,
-   * ensuring callers cannot mutate the manager's internal buffer.
-   * Documented limitation: JavaScript TypedArray memory cannot be guaranteed against garbage collection
-   * or memory inspection by privileged host processes.
+   * Returns a cloned copy of the unlocked private key for legacy callers.
    */
   getPrivateKey(): Uint8Array {
     if (this.state !== 'unlocked' || !this.unlockedPrivateKey) {
@@ -202,28 +207,13 @@ class KeyVaultManager {
 
   /**
    * Changes the passphrase of the existing vault.
-   * Ensures failed passphrase rotation leaves the original persisted vault usable.
+   * Cryptographically verifies the old passphrase against the persisted record first,
+   * generates fresh salt/IV, and updates atomically. Zeroizes temporary buffers on success and failure.
    */
   async changePassphrase(oldPassphrase: string, newPassphrase: string, id: string = 'default'): Promise<void> {
     if (typeof oldPassphrase !== 'string' || oldPassphrase.length === 0 || typeof newPassphrase !== 'string' || newPassphrase.length === 0) {
       throw new VaultError('Passphrases cannot be empty', 'INVALID_PASSPHRASE');
     }
-
-    // Retrieve private key by unlocking temporarily or using currently unlocked key if same vault
-    let privKey: Uint8Array;
-    let pubKey: Uint8Array;
-
-    if (this.state === 'unlocked' && this.activeVaultId === id && this.unlockedPrivateKey && this.cachedPublicKey) {
-      privKey = this.unlockedPrivateKey;
-      pubKey = this.cachedPublicKey;
-    } else {
-      await this.unlockVault(oldPassphrase, id);
-      privKey = this.unlockedPrivateKey!;
-      pubKey = this.cachedPublicKey!;
-    }
-
-    // Encrypt with new passphrase first before writing
-    const { salt, iv, ciphertext } = await encryptPrivateKey(privKey, pubKey, newPassphrase);
 
     const record = await getVaultRecord(id);
     if (!record) {
@@ -232,31 +222,67 @@ class KeyVaultManager {
 
     validateVaultRecord(record);
 
-    const backupRecord: VaultRecord = { ...record };
+    const salt = record.salt instanceof Uint8Array ? record.salt : new Uint8Array(record.salt);
+    const iv = record.iv instanceof Uint8Array ? record.iv : new Uint8Array(record.iv);
+    const ciphertext = record.ciphertext instanceof Uint8Array ? record.ciphertext : new Uint8Array(record.ciphertext);
+    const publicKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
 
-    record.salt = salt;
-    record.iv = iv;
-    record.ciphertext = ciphertext;
-    record.updatedAt = Date.now();
-
-    validateVaultRecord(record);
-
+    // Always cryptographically verify oldPassphrase against persisted record first
+    let privateKey: Uint8Array | null = null;
     try {
-      await saveVaultRecord(record);
-    } catch (err) {
-      // Restore backup record in memory/storage if save fails
-      try {
-        await saveVaultRecord(backupRecord);
-      } catch {
-        // ignore restore failure
+      privateKey = await decryptPrivateKey(
+        ciphertext,
+        salt,
+        iv,
+        publicKey,
+        oldPassphrase,
+        record.iterations
+      );
+      validatePrivateKey(privateKey);
+    } catch (err: unknown) {
+      if (privateKey instanceof Uint8Array) {
+        privateKey.fill(0);
       }
       const message = err instanceof Error ? err.message : String(err);
-      throw new VaultError(`Passphrase rotation failed and original vault restored: ${message}`, 'PASSPHRASE_ROTATION_FAILED');
+      throw new VaultError(`Passphrase verification failed: ${message}`, 'DECRYPTION_FAILED');
+    }
+
+    try {
+      // Encrypt with new passphrase using fresh salt and IV
+      const encrypted = await encryptPrivateKey(privateKey, publicKey, newPassphrase);
+
+      const updatedRecord: VaultRecord = {
+        ...record,
+        salt: encrypted.salt,
+        iv: encrypted.iv,
+        ciphertext: encrypted.ciphertext,
+        updatedAt: Date.now(),
+      };
+
+      validateVaultRecord(updatedRecord);
+
+      await saveVaultRecord(updatedRecord);
+
+      if (this.state === 'unlocked' && this.activeVaultId === id) {
+        if (this.unlockedPrivateKey) {
+          this.unlockedPrivateKey.fill(0);
+        }
+        this.unlockedPrivateKey = privateKey;
+        this.cachedPublicKey = publicKey;
+      } else {
+        privateKey.fill(0);
+      }
+    } catch (err: unknown) {
+      if (privateKey instanceof Uint8Array) {
+        privateKey.fill(0);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new VaultError(`Passphrase rotation failed: ${message}`, 'PASSPHRASE_ROTATION_FAILED');
     }
   }
 
   /**
-   * Deletes the vault from storage and locks it. Propagates storage failures rather than silently ignoring them.
+   * Deletes the vault from storage and locks it. Propagates storage failures.
    */
   async deleteVault(id: string = 'default'): Promise<void> {
     try {
