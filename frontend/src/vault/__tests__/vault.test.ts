@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
-import { serializeAAD, encryptPrivateKey, decryptPrivateKey } from '../crypto';
-import { SALT_SIZE, PUBLIC_KEY_SIZE, PRIVATE_KEY_SIZE } from '../crypto';
+import { serializeAAD, encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from '../crypto';
+import { SALT_SIZE, IV_SIZE, PUBLIC_KEY_SIZE, PRIVATE_KEY_SIZE } from '../crypto';
 import { vault } from '../vault';
 import { VaultError, type VaultRecord } from '../types';
 import { getVaultRecord, openVaultDatabase } from '../storage';
@@ -12,7 +12,7 @@ ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync!(...m);
 
 describe('Key Vault Cryptographic & AAD Tests', () => {
   const salt = new Uint8Array(SALT_SIZE).fill(0x01);
-  const iv = new Uint8Array(12).fill(0x02);
+  const iv = new Uint8Array(IV_SIZE).fill(0x02);
   const publicKey = new Uint8Array(PUBLIC_KEY_SIZE).fill(0x03);
   const privateKey = new Uint8Array(PRIVATE_KEY_SIZE).fill(0x04);
   const passphrase = 'SecurePassphrase123!';
@@ -29,7 +29,7 @@ describe('Key Vault Cryptographic & AAD Tests', () => {
   it('encrypts and decrypts private key successfully with AES-256-GCM and AAD', async () => {
     const { salt: rSalt, iv: rIv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
     expect(rSalt.length).toBe(SALT_SIZE);
-    expect(rIv.length).toBe(12);
+    expect(rIv.length).toBe(IV_SIZE);
     expect(ciphertext.length).toBeGreaterThan(PRIVATE_KEY_SIZE);
 
     const decrypted = await decryptPrivateKey(ciphertext, rSalt, rIv, publicKey, passphrase);
@@ -64,6 +64,34 @@ describe('Key Vault Cryptographic & AAD Tests', () => {
 
     await expect(
       decryptPrivateKey(tamperedCipher, rSalt, rIv, publicKey, passphrase)
+    ).rejects.toThrow(VaultError);
+  });
+
+  it('fails decryption with modified salt bytes', async () => {
+    const { salt: rSalt, iv: rIv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
+    const badSalt = new Uint8Array(rSalt);
+    badSalt[0] ^= 0xFF;
+
+    await expect(
+      decryptPrivateKey(ciphertext, badSalt, rIv, publicKey, passphrase)
+    ).rejects.toThrow(VaultError);
+  });
+
+  it('fails decryption with modified IV bytes', async () => {
+    const { salt: rSalt, iv: rIv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
+    const badIv = new Uint8Array(rIv);
+    badIv[0] ^= 0xFF;
+
+    await expect(
+      decryptPrivateKey(ciphertext, rSalt, badIv, publicKey, passphrase)
+    ).rejects.toThrow(VaultError);
+  });
+
+  it('fails decryption with unsupported version or iterations', async () => {
+    const { salt: rSalt, iv: rIv, ciphertext } = await encryptPrivateKey(privateKey, publicKey, passphrase);
+
+    await expect(
+      decryptPrivateKey(ciphertext, rSalt, rIv, publicKey, passphrase, PBKDF2_ITERATIONS + 1000)
     ).rejects.toThrow(VaultError);
   });
 });
@@ -104,7 +132,6 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.unlockVault(passphrase, testVaultId);
     expect(vault.getState()).toBe('unlocked');
 
-    // Passphrase rotation test (verifies old passphrase correctly whether locked or unlocked)
     vault.lockVault();
     await vault.changePassphrase(passphrase, newPassphrase, testVaultId);
 
@@ -120,19 +147,37 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     const passphrase = 'Passphrase123!';
     await vault.createVault(passphrase, testVaultId);
 
-    // Unlocked rotation with incorrect old passphrase
     await expect(
       vault.changePassphrase('WrongPass', 'NewPass123!', testVaultId)
     ).rejects.toThrow(VaultError);
 
     vault.lockVault();
 
-    // Locked rotation with incorrect old passphrase
     await expect(
       vault.changePassphrase('WrongPass', 'NewPass123!', testVaultId)
     ).rejects.toThrow(VaultError);
 
-    // Verify original passphrase still works
+    await vault.unlockVault(passphrase, testVaultId);
+    expect(vault.getState()).toBe('unlocked');
+
+    await vault.deleteVault(testVaultId);
+  });
+
+  it('tests genuine simultaneous concurrent vault creation', async () => {
+    const passphrase = 'Passphrase123!';
+    const results = await Promise.allSettled([
+      vault.createVault(passphrase, testVaultId),
+      vault.createVault(passphrase, testVaultId),
+    ]);
+
+    const successes = results.filter(r => r.status === 'fulfilled');
+    const rejections = results.filter(r => r.status === 'rejected');
+
+    expect(successes.length).toBe(1);
+    expect(rejections.length).toBe(1);
+    expect(rejections[0].status === 'rejected' && (rejections[0].reason as VaultError).code).toBe('VAULT_ALREADY_EXISTS');
+
+    expect(await vault.isVaultInitialized(testVaultId)).toBe(true);
     await vault.unlockVault(passphrase, testVaultId);
     expect(vault.getState()).toBe('unlocked');
 
@@ -160,7 +205,7 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     };
 
     // 1. Version tampering
-    await putRecordBad({ ...record!, version: 99 });
+    await putRecordBad({ ...record!, version: 99 as number });
     await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
 
     // 2. Algorithm tampering
@@ -188,20 +233,6 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
 
     db.close();
-    await vault.deleteVault(testVaultId);
-  });
-
-  it('prevents duplicate vault creation concurrently', async () => {
-    const passphrase = 'Passphrase123!';
-    await vault.createVault(passphrase, testVaultId);
-
-    const results = await Promise.allSettled([
-      vault.createVault(passphrase, testVaultId),
-      vault.createVault(passphrase, testVaultId),
-    ]);
-
-    expect(results.filter(r => r.status === 'rejected').length).toBe(2);
-
     await vault.deleteVault(testVaultId);
   });
 });

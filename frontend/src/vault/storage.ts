@@ -20,7 +20,6 @@ export function openVaultDatabase(): Promise<IDBDatabase> {
     };
 
     request.onblocked = () => {
-      // Handle blocked upgrade scenarios
       reject(new VaultError('IndexedDB open blocked by another open connection', 'DB_OPEN_BLOCKED'));
     };
 
@@ -178,12 +177,15 @@ export async function insertVaultRecord(record: VaultRecord): Promise<void> {
 
 /**
  * Retrieves a vault record by ID. Resolves ONLY upon transaction completion.
+ * Correctly handles request success without premature settlement, ensuring validation errors reject on transaction complete/abort.
  */
 export async function getVaultRecord(id: string = 'default'): Promise<VaultRecord | null> {
   const db = await openVaultDatabase();
   return new Promise((resolve, reject) => {
     let completed = false;
     let recordResult: VaultRecord | null = null;
+    let validationError: Error | null = null;
+
     const transaction = db.transaction(STORE_NAME, 'readonly');
     const store = transaction.objectStore(STORE_NAME);
     const request = store.get(id);
@@ -202,11 +204,7 @@ export async function getVaultRecord(id: string = 'default'): Promise<VaultRecor
         try {
           validateVaultRecord(recordResult);
         } catch (err) {
-          if (!completed) {
-            completed = true;
-            db.close();
-            reject(err);
-          }
+          validationError = err instanceof Error ? err : new Error(String(err));
         }
       }
     };
@@ -231,7 +229,11 @@ export async function getVaultRecord(id: string = 'default'): Promise<VaultRecor
       if (!completed) {
         completed = true;
         db.close();
-        resolve(recordResult);
+        if (validationError) {
+          reject(validationError);
+        } else {
+          resolve(recordResult);
+        }
       }
     };
   });
