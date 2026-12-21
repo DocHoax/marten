@@ -135,6 +135,7 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     vault.lockVault();
     await vault.changePassphrase(passphrase, newPassphrase, testVaultId);
 
+    // After successful rotation, old passphrase fails to unlock, new passphrase succeeds
     await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
     await vault.unlockVault(newPassphrase, testVaultId);
     expect(vault.getState()).toBe('unlocked');
@@ -163,25 +164,30 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.deleteVault(testVaultId);
   });
 
-  it('detects concurrent modification and rejects rotation via optimistic concurrency control', async () => {
+  it('detects concurrent modification between verification and replacement and rejects with CONCURRENT_MODIFICATION', async () => {
     const passphrase = 'Passphrase123!';
     await vault.createVault(passphrase, testVaultId);
     vault.lockVault();
 
-    const record = await getVaultRecord(testVaultId);
-    expect(record).not.toBeNull();
+    const recordBefore = await getVaultRecord(testVaultId);
+    expect(recordBefore).not.toBeNull();
 
-    // Modify ciphertext/salt in storage concurrently after snapshot was captured
-    const tamperedRecord = {
-      ...record!,
-      ciphertext: new Uint8Array(record!.ciphertext).fill(0xFF),
-    };
-    await saveVaultRecord(tamperedRecord);
+    const rotationPromise = vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
 
-    // Attempting rotation with old snapshot must fail due to concurrent modification check
-    await expect(
-      vault.changePassphrase(passphrase, 'NewPass123!', testVaultId)
-    ).rejects.toThrow(VaultError);
+    // Wait 20ms during decryption, then modify record in storage so that when transaction opens, currentRecord != snapshot
+    await new Promise(resolve => setTimeout(resolve, 20));
+
+    await saveVaultRecord({
+      ...recordBefore!,
+      ciphertext: new Uint8Array(recordBefore!.ciphertext).fill(0xEE),
+    });
+
+    await expect(rotationPromise).rejects.toThrow(VaultError);
+    const err = await rotationPromise.catch(e => e);
+    expect((err as VaultError).code).toBe('CONCURRENT_MODIFICATION');
+
+    // Verify original passphrase still successfully unlocks the un-overwritten record (or that the tampered record requires its own passphrase or fails decryption rather than succeeding with wrong passphrase)
+    await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
 
     await vault.deleteVault(testVaultId);
   });
@@ -200,7 +206,9 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     const rejections = results.filter(r => r.status === 'rejected');
 
     expect(successes.length + rejections.length).toBe(2);
-    expect(successes.length).toBeGreaterThanOrEqual(1);
+    expect(successes.length).toBe(1);
+    expect(rejections.length).toBe(1);
+    expect((rejections[0] as PromiseRejectedResult).reason.code).toBe('CONCURRENT_MODIFICATION');
 
     await vault.deleteVault(testVaultId);
   });
