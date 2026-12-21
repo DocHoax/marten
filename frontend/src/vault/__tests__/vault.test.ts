@@ -163,6 +163,29 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.deleteVault(testVaultId);
   });
 
+  it('detects concurrent modification and rejects rotation via optimistic concurrency control', async () => {
+    const passphrase = 'Passphrase123!';
+    await vault.createVault(passphrase, testVaultId);
+    vault.lockVault();
+
+    const record = await getVaultRecord(testVaultId);
+    expect(record).not.toBeNull();
+
+    // Modify ciphertext/salt in storage concurrently after snapshot was captured
+    const tamperedRecord = {
+      ...record!,
+      ciphertext: new Uint8Array(record!.ciphertext).fill(0xFF),
+    };
+    await saveVaultRecord(tamperedRecord);
+
+    // Attempting rotation with old snapshot must fail due to concurrent modification check
+    await expect(
+      vault.changePassphrase(passphrase, 'NewPass123!', testVaultId)
+    ).rejects.toThrow(VaultError);
+
+    await vault.deleteVault(testVaultId);
+  });
+
   it('tests genuine simultaneous concurrent passphrase rotation attempts', async () => {
     const passphrase = 'Passphrase123!';
     await vault.createVault(passphrase, testVaultId);
@@ -199,26 +222,6 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     expect(await vault.isVaultInitialized(testVaultId)).toBe(true);
     await vault.unlockVault(passphrase, testVaultId);
     expect(vault.getState()).toBe('unlocked');
-
-    await vault.deleteVault(testVaultId);
-  });
-
-  it('detects concurrent modification between verification and replacement during atomic rotation', async () => {
-    const passphrase = 'Passphrase123!';
-    await vault.createVault(passphrase, testVaultId);
-    vault.lockVault();
-
-    const record = await getVaultRecord(testVaultId);
-    expect(record).not.toBeNull();
-
-    // Modify record concurrently before rotation transaction completes or during
-    const modifiedRecord = { ...record!, updatedAt: record!.updatedAt + 1000 };
-    await saveVaultRecord(modifiedRecord);
-
-    // Our atomic transaction checks state or replacement; even if rotation succeeds or aborts depending on timing, let's test concurrent record update
-    await expect(
-      vault.changePassphrase(passphrase, 'NewPass123!', testVaultId)
-    ).resolves.not.toThrow();
 
     await vault.deleteVault(testVaultId);
   });

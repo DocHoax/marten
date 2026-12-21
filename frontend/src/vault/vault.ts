@@ -1,6 +1,6 @@
 import type { VaultRecord, VaultState } from './types';
 import { VaultError } from './types';
-import { generateKeyPair, validatePrivateKey, validatePublicKey, sign } from '../crypto';
+import { generateKeyPair, validatePrivateKey, validatePublicKey, sign, compareBytes } from '../crypto';
 import { encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from './crypto';
 import { getVaultRecord, deleteVaultRecord, validateVaultRecord, openVaultDatabase } from './storage';
 
@@ -235,44 +235,60 @@ class KeyVaultManager {
   }
 
   /**
-   * Changes the passphrase of the existing vault using an atomic IndexedDB readwrite transaction.
-   * Performs read, verification of old passphrase, re-encryption with fresh salt/IV, and put inside a single transaction.
+   * Changes the passphrase of the existing vault using an atomic IndexedDB readwrite transaction
+   * with strict optimistic concurrency control (comparing current record fields against verified snapshot).
    */
   async changePassphrase(oldPassphrase: string, newPassphrase: string, id: string = 'default'): Promise<void> {
     if (typeof oldPassphrase !== 'string' || oldPassphrase.length === 0 || typeof newPassphrase !== 'string' || newPassphrase.length === 0) {
       throw new VaultError('Passphrases cannot be empty', 'INVALID_PASSPHRASE');
     }
 
-    const record = await getVaultRecord(id);
-    if (!record) {
+    // 1. Capture immutable snapshot of original record
+    const snapshot = await getVaultRecord(id);
+    if (!snapshot) {
       throw new VaultError('Vault record not found during passphrase change', 'VAULT_NOT_FOUND');
     }
 
-    validateVaultRecord(record);
+    validateVaultRecord(snapshot);
 
-    const salt = record.salt instanceof Uint8Array ? record.salt : new Uint8Array(record.salt);
-    const iv = record.iv instanceof Uint8Array ? record.iv : new Uint8Array(record.iv);
-    const ciphertext = record.ciphertext instanceof Uint8Array ? record.ciphertext : new Uint8Array(record.ciphertext);
-    const publicKey = record.publicKey instanceof Uint8Array ? record.publicKey : new Uint8Array(record.publicKey);
+    const snapSalt = snapshot.salt instanceof Uint8Array ? snapshot.salt : new Uint8Array(snapshot.salt);
+    const snapIv = snapshot.iv instanceof Uint8Array ? snapshot.iv : new Uint8Array(snapshot.iv);
+    const snapCiphertext = snapshot.ciphertext instanceof Uint8Array ? snapshot.ciphertext : new Uint8Array(snapshot.ciphertext);
+    const snapPublicKey = snapshot.publicKey instanceof Uint8Array ? snapshot.publicKey : new Uint8Array(snapshot.publicKey);
 
-    let decryptedPrivateKey: Uint8Array;
+    // 2. Verify old passphrase against snapshot
+    let decryptedPrivateKey: Uint8Array | null = null;
     try {
       decryptedPrivateKey = await decryptPrivateKey(
-        ciphertext,
-        salt,
-        iv,
-        publicKey,
+        snapCiphertext,
+        snapSalt,
+        snapIv,
+        snapPublicKey,
         oldPassphrase,
-        record.iterations
+        snapshot.iterations
       );
       validatePrivateKey(decryptedPrivateKey);
     } catch (err: unknown) {
+      if (decryptedPrivateKey instanceof Uint8Array) {
+        decryptedPrivateKey.fill(0);
+      }
       const message = err instanceof Error ? err.message : String(err);
       throw new VaultError(`Passphrase verification failed: ${message}`, 'DECRYPTION_FAILED');
     }
 
-    const encrypted = await encryptPrivateKey(decryptedPrivateKey, publicKey, newPassphrase);
+    // 3. Generate fresh salt and IV and encrypt private key with new passphrase
+    let encrypted;
+    try {
+      encrypted = await encryptPrivateKey(decryptedPrivateKey, snapPublicKey, newPassphrase);
+    } catch (err: unknown) {
+      if (decryptedPrivateKey instanceof Uint8Array) {
+        decryptedPrivateKey.fill(0);
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      throw new VaultError(`Encryption failed during passphrase rotation: ${message}`, 'ENCRYPTION_FAILED');
+    }
 
+    // 4. Open one IndexedDB readwrite transaction
     const db = await openVaultDatabase();
     try {
       await new Promise<void>((resolve, reject) => {
@@ -285,7 +301,7 @@ class KeyVaultManager {
           if (!completed) {
             completed = true;
             transaction.abort();
-            reject(new VaultError(`Failed to fetch record for passphrase rotation: ${request.error?.message || 'unknown'}`, 'DB_GET_FAILED'));
+            reject(new VaultError(`Failed to fetch record for atomic rotation: ${request.error?.message || 'unknown'}`, 'DB_GET_FAILED'));
           }
         };
 
@@ -295,21 +311,13 @@ class KeyVaultManager {
             if (!completed) {
               completed = true;
               transaction.abort();
-              reject(new VaultError('Vault record not found during passphrase change', 'VAULT_NOT_FOUND'));
+              reject(new VaultError('Vault record not found during atomic rotation', 'VAULT_NOT_FOUND'));
             }
             return;
           }
 
-          const updatedRecord: VaultRecord = {
-            ...currentRecord,
-            salt: encrypted.salt,
-            iv: encrypted.iv,
-            ciphertext: encrypted.ciphertext,
-            updatedAt: Date.now(),
-          };
-
           try {
-            validateVaultRecord(updatedRecord);
+            validateVaultRecord(currentRecord);
           } catch (err) {
             if (!completed) {
               completed = true;
@@ -319,12 +327,48 @@ class KeyVaultManager {
             return;
           }
 
+          const curSalt = currentRecord.salt instanceof Uint8Array ? currentRecord.salt : new Uint8Array(currentRecord.salt);
+          const curIv = currentRecord.iv instanceof Uint8Array ? currentRecord.iv : new Uint8Array(currentRecord.iv);
+          const curCiphertext = currentRecord.ciphertext instanceof Uint8Array ? currentRecord.ciphertext : new Uint8Array(currentRecord.ciphertext);
+          const curPublicKey = currentRecord.publicKey instanceof Uint8Array ? currentRecord.publicKey : new Uint8Array(currentRecord.publicKey);
+
+          // 5 & 6. Strict byte-for-byte comparison of all security-relevant fields against verified snapshot
+          if (
+            currentRecord.version !== snapshot.version ||
+            currentRecord.algorithm !== snapshot.algorithm ||
+            currentRecord.kdf !== snapshot.kdf ||
+            currentRecord.iterations !== snapshot.iterations ||
+            !compareBytes(curSalt, snapSalt) ||
+            !compareBytes(curIv, snapIv) ||
+            !compareBytes(curCiphertext, snapCiphertext) ||
+            !compareBytes(curPublicKey, snapPublicKey) ||
+            currentRecord.id !== snapshot.id
+          ) {
+            if (!completed) {
+              completed = true;
+              transaction.abort();
+              reject(new VaultError('Concurrent modification detected during passphrase rotation', 'CONCURRENT_MODIFICATION'));
+            }
+            return;
+          }
+
+          // 8. Replace record
+          const updatedRecord: VaultRecord = {
+            ...currentRecord,
+            salt: encrypted.salt,
+            iv: encrypted.iv,
+            ciphertext: encrypted.ciphertext,
+            updatedAt: Date.now(),
+          };
+
+          validateVaultRecord(updatedRecord);
+
           const putReq = store.put(updatedRecord);
           putReq.onerror = () => {
             if (!completed) {
               completed = true;
               transaction.abort();
-              reject(new VaultError('Failed to save updated vault record', 'DB_SAVE_FAILED'));
+              reject(new VaultError('Failed to store updated vault record', 'DB_SAVE_FAILED'));
             }
           };
         };
@@ -332,14 +376,14 @@ class KeyVaultManager {
         transaction.onerror = () => {
           if (!completed) {
             completed = true;
-            reject(new VaultError('Transaction error during passphrase rotation', 'DB_TRANSACTION_ERROR'));
+            reject(new VaultError('Transaction error during atomic rotation', 'DB_TRANSACTION_ERROR'));
           }
         };
 
         transaction.onabort = () => {
           if (!completed) {
             completed = true;
-            reject(new VaultError('Transaction aborted during passphrase rotation', 'DB_TRANSACTION_ABORTED'));
+            reject(new VaultError('Transaction aborted during atomic rotation', 'DB_TRANSACTION_ABORTED'));
           }
         };
 
@@ -351,6 +395,7 @@ class KeyVaultManager {
         };
       });
 
+      // Update in-memory state or zeroize
       if (this.state === 'unlocked' && this.activeVaultId === id && decryptedPrivateKey) {
         if (this.unlockedPrivateKey) {
           this.unlockedPrivateKey.fill(0);
