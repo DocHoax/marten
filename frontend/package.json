@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "vitest run src/crypto.test.ts src/__tests__/App.test.tsx"
+    "test": "vitest run src/crypto.test.ts src/__tests__/App.test.tsx src/vault/__tests__/vault.test.ts"
   },
   "dependencies": {
     "@noble/ed25519": "2.2.2",
@@ -33,6 +33,7 @@
     "eslint": "^10.15.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
+    "fake-indexeddb": "^6.2.9",
     "globals": "^17.14.0",
     "jsdom": "^26.0.0",
     "tsx": "4.19.2",
