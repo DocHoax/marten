@@ -13,13 +13,6 @@ export class KeyVaultManager {
   constructor() {}
 
   /**
-   * Protected hook executed after local passphrase verification and encryption,
-   * immediately before opening the atomic replacement transaction.
-   * Can be overridden by test subclasses for deterministic concurrency synchronization.
-   */
-  protected async onBeforeAtomicReplace(): Promise<void> {}
-
-  /**
    * Checks whether a vault is initialized in storage.
    * Correctly propagates INDEXEDDB_UNAVAILABLE and genuine storage errors rather than returning false.
    */
@@ -294,8 +287,6 @@ export class KeyVaultManager {
       const message = err instanceof Error ? err.message : String(err);
       throw new VaultError(`Encryption failed during passphrase rotation: ${message}`, 'ENCRYPTION_FAILED');
     }
-
-    await this.onBeforeAtomicReplace();
 
     // 4. Open one IndexedDB readwrite transaction
     const db = await openVaultDatabase();

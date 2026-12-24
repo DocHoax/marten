@@ -3,23 +3,13 @@ import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { serializeAAD, encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from '../crypto';
 import { SALT_SIZE, IV_SIZE, PUBLIC_KEY_SIZE, PRIVATE_KEY_SIZE } from '../crypto';
-import { vault, KeyVaultManager } from '../vault';
+import { vault } from '../vault';
 import { VaultError, type VaultRecord } from '../types';
 import { getVaultRecord, openVaultDatabase, validateVaultRecord, saveVaultRecord } from '../storage';
 import { generateKeyPair, compareBytes } from '../../crypto';
 
 ed.etc.sha512Sync = (...m: Uint8Array[]) => sha512(ed.etc.concatBytes(...m));
 ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync!(...m);
-
-class TestKeyVaultManager extends KeyVaultManager {
-  _testSyncCallback?: () => Promise<void> | void;
-
-  protected async onBeforeAtomicReplace(): Promise<void> {
-    if (this._testSyncCallback) {
-      await this._testSyncCallback();
-    }
-  }
-}
 
 describe('Key Vault Cryptographic & AAD Tests', () => {
   const salt = new Uint8Array(SALT_SIZE).fill(0x01);
@@ -155,10 +145,14 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     }
   });
 
-  it('confirms production vault singleton does not expose any test synchronization hook', () => {
+  it('confirms production vault singleton and class expose no synchronization hooks or extension points', () => {
     expect('_testSyncCallback' in vault).toBe(false);
-    // @ts-expect-error checking property existence
-    expect(vault._testSyncCallback).toBeUndefined();
+    expect('onBeforeAtomicReplace' in vault).toBe(false);
+    expect(Object.getOwnPropertyNames(vault)).not.toContain('_testSyncCallback');
+    expect(Object.getOwnPropertyNames(vault)).not.toContain('onBeforeAtomicReplace');
+    const proto = Object.getPrototypeOf(vault);
+    expect(proto.onBeforeAtomicReplace).toBeUndefined();
+    expect(proto._testSyncCallback).toBeUndefined();
   });
 
   it('handles complete vault lifecycle', async () => {
@@ -218,16 +212,14 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.deleteVault(testVaultId);
   });
 
-  it('detects concurrent modification deterministically using synchronization seam, preserves concurrent record intact, and unlocks successfully with concurrent passphrase', async () => {
-    const testVault = new TestKeyVaultManager();
+  it('detects concurrent modification during async KDF derivation, preserves concurrent record intact, and unlocks successfully with concurrent passphrase', async () => {
     const passphrase = 'Passphrase123!';
-    await testVault.createVault(passphrase, testVaultId);
-    testVault.lockVault();
+    await vault.createVault(passphrase, testVaultId);
+    vault.lockVault();
 
     const originalRecord = await getVaultRecord(testVaultId);
     expect(originalRecord).not.toBeNull();
 
-    // Create an independent valid replacement record representing a concurrent write
     const altPassphrase = 'ConcurrentPassphrase456!';
     const altKp = await generateKeyPair();
     const altEncrypted = await encryptPrivateKey(altKp.privateKey, altKp.publicKey, altPassphrase);
@@ -240,21 +232,20 @@ describe('Key Vault Security & Failure Mode Tests', () => {
       updatedAt: Date.now() + 1000,
     };
 
-    // Use test sync callback on testVault to save concurrent record to storage after local verification/encryption but before transaction opens
-    testVault._testSyncCallback = async () => {
-      await saveVaultRecord(concurrentRecord);
-    };
+    // Launch changePassphrase (async KDF derivation runs)
+    const rotationPromise = vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
 
-    // Attempt rotation with stale snapshot -> should reject with CONCURRENT_MODIFICATION
+    // Immediately save concurrent record to storage while KDF derivation is running
+    await saveVaultRecord(concurrentRecord);
+
+    // Await rotation promise -> should reject with CONCURRENT_MODIFICATION
     try {
-      await testVault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
+      await rotationPromise;
       expect.fail('Expected CONCURRENT_MODIFICATION error');
     } catch (err: unknown) {
       expect(err).toBeInstanceOf(VaultError);
       expect((err as VaultError).code).toBe('CONCURRENT_MODIFICATION');
     }
-
-    testVault._testSyncCallback = undefined;
 
     // Verify byte-for-byte that the concurrently written record remains unchanged and intact
     const persistedAfter = await getVaultRecord(testVaultId);
@@ -266,11 +257,11 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     expect(Array.from(persistedAfter!.iv)).toEqual(Array.from(concurrentRecord.iv));
 
     // Verify that the concurrently written record can still be unlocked using its corresponding passphrase
-    const unlockedPubKey = await testVault.unlockVault(altPassphrase, testVaultId);
+    const unlockedPubKey = await vault.unlockVault(altPassphrase, testVaultId);
     expect(unlockedPubKey.length).toBe(PUBLIC_KEY_SIZE);
-    expect(testVault.getState()).toBe('unlocked');
+    expect(vault.getState()).toBe('unlocked');
 
-    await testVault.deleteVault(testVaultId);
+    await vault.deleteVault(testVaultId);
   });
 
   it('tests genuine simultaneous concurrent passphrase rotation attempts with full invariant verification', async () => {
