@@ -4,15 +4,20 @@ import { generateKeyPair, validatePrivateKey, validatePublicKey, sign, compareBy
 import { encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from './crypto';
 import { getVaultRecord, deleteVaultRecord, validateVaultRecord, openVaultDatabase } from './storage';
 
-class KeyVaultManager {
+export class KeyVaultManager {
   private state: VaultState = 'uninitialized';
   private unlockedPrivateKey: Uint8Array | null = null;
   private cachedPublicKey: Uint8Array | null = null;
   private activeVaultId: string = 'default';
-  /** @internal Test synchronization hook */
-  _testSyncCallback?: () => Promise<void> | void;
 
   constructor() {}
+
+  /**
+   * Protected hook executed after local passphrase verification and encryption,
+   * immediately before opening the atomic replacement transaction.
+   * Can be overridden by test subclasses for deterministic concurrency synchronization.
+   */
+  protected async onBeforeAtomicReplace(): Promise<void> {}
 
   /**
    * Checks whether a vault is initialized in storage.
@@ -290,9 +295,7 @@ class KeyVaultManager {
       throw new VaultError(`Encryption failed during passphrase rotation: ${message}`, 'ENCRYPTION_FAILED');
     }
 
-    if (this._testSyncCallback) {
-      await this._testSyncCallback();
-    }
+    await this.onBeforeAtomicReplace();
 
     // 4. Open one IndexedDB readwrite transaction
     const db = await openVaultDatabase();
