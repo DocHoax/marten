@@ -5,7 +5,8 @@ import { serializeAAD, encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS }
 import { SALT_SIZE, IV_SIZE, PUBLIC_KEY_SIZE, PRIVATE_KEY_SIZE } from '../crypto';
 import { vault } from '../vault';
 import { VaultError, type VaultRecord } from '../types';
-import { getVaultRecord, openVaultDatabase, saveVaultRecord } from '../storage';
+import { getVaultRecord, openVaultDatabase, validateVaultRecord, saveVaultRecord } from '../storage';
+import { generateKeyPair, compareBytes } from '../../crypto';
 
 ed.etc.sha512Sync = (...m: Uint8Array[]) => sha512(ed.etc.concatBytes(...m));
 ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync!(...m);
@@ -17,13 +18,49 @@ describe('Key Vault Cryptographic & AAD Tests', () => {
   const privateKey = new Uint8Array(PRIVATE_KEY_SIZE).fill(0x04);
   const passphrase = 'SecurePassphrase123!';
 
-  it('serializes AAD deterministically and measures exactly 97 bytes', () => {
+  it('serializes AAD deterministically, measures exactly 97 bytes, and matches exact expected byte fixture', () => {
     const aad1 = serializeAAD(salt, iv, publicKey);
     const aad2 = serializeAAD(salt, iv, publicKey);
 
     expect(aad1.length).toBe(97);
     expect(aad2.length).toBe(97);
     expect(Array.from(aad1)).toEqual(Array.from(aad2));
+
+    // Construct independent expected AAD byte fixture
+    const expected = new Uint8Array(97);
+    const view = new DataView(expected.buffer);
+    let off = 0;
+
+    // 1. Version: uint32 big-endian (4 bytes)
+    view.setUint32(off, 1, false);
+    off += 4;
+
+    // 2. Algorithm: UTF-8 "aes-256-gcm" (11 bytes)
+    const algBytes = new TextEncoder().encode('aes-256-gcm');
+    expected.set(algBytes, off);
+    off += 11;
+
+    // 3. KDF: UTF-8 "pbkdf2-hmac-sha256" (18 bytes)
+    const kdfBytes = new TextEncoder().encode('pbkdf2-hmac-sha256');
+    expected.set(kdfBytes, off);
+    off += 18;
+
+    // 4. Iterations: uint32 big-endian (4 bytes)
+    view.setUint32(off, PBKDF2_ITERATIONS, false);
+    off += 4;
+
+    // 5. Salt: 16 bytes
+    expected.set(salt, off);
+    off += SALT_SIZE;
+
+    // 6. IV: 12 bytes
+    expected.set(iv, off);
+    off += IV_SIZE;
+
+    // 7. Public key: 32 bytes
+    expected.set(publicKey, off);
+
+    expect(Array.from(aad1)).toEqual(Array.from(expected));
   });
 
   it('encrypts and decrypts private key successfully with AES-256-GCM and AAD', async () => {
@@ -97,10 +134,12 @@ describe('Key Vault Cryptographic & AAD Tests', () => {
 });
 
 describe('Key Vault Security & Failure Mode Tests', () => {
-  const testVaultId = 'test_vault_' + Math.random();
+  let testVaultId: string;
 
   beforeEach(async () => {
+    testVaultId = 'test_vault_' + Math.random() + '_' + Date.now();
     try {
+      vault._testSyncCallback = undefined;
       await vault.deleteVault(testVaultId);
     } catch {
       // ignore
@@ -164,51 +203,107 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.deleteVault(testVaultId);
   });
 
-  it('detects concurrent modification between verification and replacement and rejects with CONCURRENT_MODIFICATION', async () => {
+  it('detects concurrent modification deterministically using synchronization seam, preserves concurrent record intact, and unlocks successfully with concurrent passphrase', async () => {
     const passphrase = 'Passphrase123!';
     await vault.createVault(passphrase, testVaultId);
     vault.lockVault();
 
-    const recordBefore = await getVaultRecord(testVaultId);
-    expect(recordBefore).not.toBeNull();
+    const originalRecord = await getVaultRecord(testVaultId);
+    expect(originalRecord).not.toBeNull();
 
-    const rotationPromise = vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
+    // Create an independent valid replacement record representing a concurrent write
+    const altPassphrase = 'ConcurrentPassphrase456!';
+    const altKp = await generateKeyPair();
+    const altEncrypted = await encryptPrivateKey(altKp.privateKey, altKp.publicKey, altPassphrase);
+    const concurrentRecord: VaultRecord = {
+      ...originalRecord!,
+      ciphertext: altEncrypted.ciphertext,
+      salt: altEncrypted.salt,
+      iv: altEncrypted.iv,
+      publicKey: altKp.publicKey,
+      updatedAt: Date.now() + 1000,
+    };
 
-    // Wait 20ms during decryption, then modify record in storage so that when transaction opens, currentRecord != snapshot
-    await new Promise(resolve => setTimeout(resolve, 20));
+    // Use test sync callback to save concurrent record to storage after local verification/encryption but before transaction opens
+    vault._testSyncCallback = async () => {
+      await saveVaultRecord(concurrentRecord);
+    };
 
-    await saveVaultRecord({
-      ...recordBefore!,
-      ciphertext: new Uint8Array(recordBefore!.ciphertext).fill(0xEE),
-    });
+    // Attempt rotation with stale snapshot -> should reject with CONCURRENT_MODIFICATION
+    try {
+      await vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
+      expect.fail('Expected CONCURRENT_MODIFICATION error');
+    } catch (err: unknown) {
+      expect(err).toBeInstanceOf(VaultError);
+      expect((err as VaultError).code).toBe('CONCURRENT_MODIFICATION');
+    }
 
-    await expect(rotationPromise).rejects.toThrow(VaultError);
-    const err = await rotationPromise.catch(e => e);
-    expect((err as VaultError).code).toBe('CONCURRENT_MODIFICATION');
+    vault._testSyncCallback = undefined;
 
-    // Verify original passphrase still successfully unlocks the un-overwritten record (or that the tampered record requires its own passphrase or fails decryption rather than succeeding with wrong passphrase)
-    await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
+    // Verify byte-for-byte that the concurrently written record remains unchanged and intact
+    const persistedAfter = await getVaultRecord(testVaultId);
+    expect(persistedAfter).not.toBeNull();
+    const persistedCipher = persistedAfter!.ciphertext instanceof Uint8Array ? persistedAfter!.ciphertext : new Uint8Array(persistedAfter!.ciphertext);
+    const expectedCipher = concurrentRecord.ciphertext instanceof Uint8Array ? concurrentRecord.ciphertext : new Uint8Array(concurrentRecord.ciphertext);
+    expect(Array.from(persistedCipher)).toEqual(Array.from(expectedCipher));
+    expect(Array.from(persistedAfter!.salt)).toEqual(Array.from(concurrentRecord.salt));
+    expect(Array.from(persistedAfter!.iv)).toEqual(Array.from(concurrentRecord.iv));
+
+    // Verify that the concurrently written record can still be unlocked using its corresponding passphrase
+    const unlockedPubKey = await vault.unlockVault(altPassphrase, testVaultId);
+    expect(unlockedPubKey.length).toBe(PUBLIC_KEY_SIZE);
+    expect(vault.getState()).toBe('unlocked');
 
     await vault.deleteVault(testVaultId);
   });
 
-  it('tests genuine simultaneous concurrent passphrase rotation attempts', async () => {
+  it('tests genuine simultaneous concurrent passphrase rotation attempts with full invariant verification', async () => {
     const passphrase = 'Passphrase123!';
-    await vault.createVault(passphrase, testVaultId);
+    const originalPubKey = await vault.createVault(passphrase, testVaultId);
     vault.lockVault();
 
-    const results = await Promise.allSettled([
-      vault.changePassphrase(passphrase, 'NewPass1!', testVaultId),
-      vault.changePassphrase(passphrase, 'NewPass2!', testVaultId),
-    ]);
+    const p1 = vault.changePassphrase(passphrase, 'PassA123!', testVaultId);
+    const p2 = vault.changePassphrase(passphrase, 'PassB456!', testVaultId);
+
+    const results = await Promise.allSettled([p1, p2]);
 
     const successes = results.filter(r => r.status === 'fulfilled');
     const rejections = results.filter(r => r.status === 'rejected');
 
-    expect(successes.length + rejections.length).toBe(2);
     expect(successes.length).toBe(1);
     expect(rejections.length).toBe(1);
     expect((rejections[0] as PromiseRejectedResult).reason.code).toBe('CONCURRENT_MODIFICATION');
+
+    let winningPass = 'PassA123!';
+    let losingPass = 'PassB456!';
+
+    try {
+      await vault.unlockVault(winningPass, testVaultId);
+    } catch {
+      winningPass = 'PassB456!';
+      losingPass = 'PassA123!';
+      await vault.unlockVault(winningPass, testVaultId);
+    }
+
+    expect(vault.getState()).toBe('unlocked');
+    expect(winningPass).toBeTruthy();
+
+    // Verify losing passphrase cannot unlock
+    vault.lockVault();
+    await expect(vault.unlockVault(losingPass, testVaultId)).rejects.toThrow(VaultError);
+
+    // Verify original passphrase cannot unlock
+    await expect(vault.unlockVault(passphrase, testVaultId)).rejects.toThrow(VaultError);
+
+    // Verify public key remains identical to original identity public key
+    const finalPubKey = await vault.getPublicKey(testVaultId);
+    expect(finalPubKey).not.toBeNull();
+    expect(Array.from(finalPubKey!)).toEqual(Array.from(originalPubKey));
+
+    // Verify final persisted record passes metadata validation
+    const finalRecord = await getVaultRecord(testVaultId);
+    expect(finalRecord).not.toBeNull();
+    expect(() => validateVaultRecord(finalRecord!)).not.toThrow();
 
     await vault.deleteVault(testVaultId);
   });
@@ -230,6 +325,53 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     expect(await vault.isVaultInitialized(testVaultId)).toBe(true);
     await vault.unlockVault(passphrase, testVaultId);
     expect(vault.getState()).toBe('unlocked');
+
+    await vault.deleteVault(testVaultId);
+  });
+
+  it('asserts persistence confidentiality: contains only encrypted private key and metadata, no plaintext secrets or passphrases', async () => {
+    const passphrase = 'SecretPassphrase999!';
+    await vault.createVault(passphrase, testVaultId);
+    vault.lockVault();
+
+    const record = await getVaultRecord(testVaultId);
+    expect(record).not.toBeNull();
+
+    // Verify required cryptographic metadata and encrypted ciphertext are present
+    expect(record!.version).toBe(1);
+    expect(record!.algorithm).toBe('aes-256-gcm');
+    expect(record!.kdf).toBe('pbkdf2-hmac-sha256');
+    expect(record!.iterations).toBe(PBKDF2_ITERATIONS);
+    expect(record!.salt.length).toBe(SALT_SIZE);
+    expect(record!.iv.length).toBe(IV_SIZE);
+    expect(record!.publicKey.length).toBe(PUBLIC_KEY_SIZE);
+    expect(record!.ciphertext.length).toBeGreaterThan(0);
+
+    // Verify record does NOT contain plaintext private key, passphrase, derived key, or any plaintext secret
+    const recordJson = JSON.stringify(record, (_, value) => {
+      if (value instanceof Uint8Array) {
+        return Array.from(value);
+      }
+      return value;
+    });
+
+    expect(recordJson).not.toContain(passphrase);
+
+    const ciphertext = record!.ciphertext instanceof Uint8Array ? record!.ciphertext : new Uint8Array(record!.ciphertext);
+    const saltBytes = record!.salt instanceof Uint8Array ? record!.salt : new Uint8Array(record!.salt);
+    const ivBytes = record!.iv instanceof Uint8Array ? record!.iv : new Uint8Array(record!.iv);
+    const pubKeyBytes = record!.publicKey instanceof Uint8Array ? record!.publicKey : new Uint8Array(record!.publicKey);
+
+    const decrypted = await decryptPrivateKey(
+      ciphertext,
+      saltBytes,
+      ivBytes,
+      pubKeyBytes,
+      passphrase,
+      record!.iterations
+    );
+    expect(compareBytes(ciphertext, decrypted)).toBe(false);
+    expect(recordJson).not.toContain(Array.from(decrypted).join(','));
 
     await vault.deleteVault(testVaultId);
   });

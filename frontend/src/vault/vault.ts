@@ -9,6 +9,8 @@ class KeyVaultManager {
   private unlockedPrivateKey: Uint8Array | null = null;
   private cachedPublicKey: Uint8Array | null = null;
   private activeVaultId: string = 'default';
+  /** @internal Test synchronization hook */
+  _testSyncCallback?: () => Promise<void> | void;
 
   constructor() {}
 
@@ -286,6 +288,10 @@ class KeyVaultManager {
       }
       const message = err instanceof Error ? err.message : String(err);
       throw new VaultError(`Encryption failed during passphrase rotation: ${message}`, 'ENCRYPTION_FAILED');
+    }
+
+    if (this._testSyncCallback) {
+      await this._testSyncCallback();
     }
 
     // 4. Open one IndexedDB readwrite transaction
