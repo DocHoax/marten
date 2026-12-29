@@ -401,10 +401,7 @@ export class KeyVaultManager {
           this.unlockedPrivateKey.fill(0);
         }
         this.unlockedPrivateKey = decryptedPrivateKey;
-        const pub = await this.getPublicKey(id);
-        if (pub) {
-          this.cachedPublicKey = pub;
-        }
+        this.cachedPublicKey = new Uint8Array(snapPublicKey);
         // Ownership transferred, prevent cleanup from zeroizing active key
         decryptedPrivateKey = null;
       } else {
