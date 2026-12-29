@@ -288,12 +288,13 @@ export class KeyVaultManager {
       throw new VaultError(`Encryption failed during passphrase rotation: ${message}`, 'ENCRYPTION_FAILED');
     }
 
-    // 4. Open one IndexedDB readwrite transaction
-    const db = await openVaultDatabase();
+    let db: IDBDatabase | null = null;
+    let rotationSucceeded = false;
     try {
+      db = await openVaultDatabase();
       await new Promise<void>((resolve, reject) => {
         let completed = false;
-        const transaction = db.transaction('vault_store', 'readwrite');
+        const transaction = db!.transaction('vault_store', 'readwrite');
         const store = transaction.objectStore('vault_store');
         const request = store.get(id);
 
@@ -395,6 +396,8 @@ export class KeyVaultManager {
         };
       });
 
+      rotationSucceeded = true;
+
       // Update in-memory state or zeroize
       if (this.state === 'unlocked' && this.activeVaultId === id && decryptedPrivateKey) {
         if (this.unlockedPrivateKey) {
@@ -405,25 +408,25 @@ export class KeyVaultManager {
         if (pub) {
           this.cachedPublicKey = pub;
         }
-      } else {
-        if (decryptedPrivateKey instanceof Uint8Array) {
-          decryptedPrivateKey.fill(0);
-        }
       }
     } catch (err: unknown) {
-      if (decryptedPrivateKey instanceof Uint8Array) {
-        decryptedPrivateKey.fill(0);
-      }
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof VaultError) {
         throw err;
       }
       throw new VaultError(`Passphrase rotation failed: ${message}`, 'PASSPHRASE_ROTATION_FAILED');
     } finally {
-      try {
-        db.close();
-      } catch {
-        // ignore
+      if (db) {
+        try {
+          db.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (!rotationSucceeded) {
+        if (decryptedPrivateKey instanceof Uint8Array) {
+          decryptedPrivateKey.fill(0);
+        }
       }
     }
   }

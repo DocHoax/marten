@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as ed from '@noble/ed25519';
 import { sha512 } from '@noble/hashes/sha2.js';
 import { serializeAAD, encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS } from '../crypto';
@@ -7,6 +7,8 @@ import { vault } from '../vault';
 import { VaultError, type VaultRecord } from '../types';
 import { getVaultRecord, openVaultDatabase, validateVaultRecord, saveVaultRecord } from '../storage';
 import { generateKeyPair, compareBytes } from '../../crypto';
+import * as storage from '../storage';
+import * as cryptoModule from '../crypto';
 
 ed.etc.sha512Sync = (...m: Uint8Array[]) => sha512(ed.etc.concatBytes(...m));
 ed.etc.sha512Async = async (...m: Uint8Array[]) => ed.etc.sha512Sync!(...m);
@@ -232,19 +234,24 @@ describe('Key Vault Security & Failure Mode Tests', () => {
       updatedAt: Date.now() + 1000,
     };
 
-    // Launch changePassphrase (async KDF derivation runs)
-    const rotationPromise = vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
+    const originalGetVaultRecord = storage.getVaultRecord;
+    const getVaultRecordSpy = vi.spyOn(storage, 'getVaultRecord').mockImplementation(async (id) => {
+      const record = await originalGetVaultRecord(id);
+      if (id === testVaultId) {
+        getVaultRecordSpy.mockRestore();
+        await storage.saveVaultRecord(concurrentRecord);
+      }
+      return record;
+    });
 
-    // Immediately save concurrent record to storage while KDF derivation is running
-    await saveVaultRecord(concurrentRecord);
-
-    // Await rotation promise -> should reject with CONCURRENT_MODIFICATION
     try {
-      await rotationPromise;
+      await vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
       expect.fail('Expected CONCURRENT_MODIFICATION error');
     } catch (err: unknown) {
       expect(err).toBeInstanceOf(VaultError);
       expect((err as VaultError).code).toBe('CONCURRENT_MODIFICATION');
+    } finally {
+      getVaultRecordSpy.mockRestore();
     }
 
     // Verify byte-for-byte that the concurrently written record remains unchanged and intact
@@ -261,6 +268,38 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     expect(unlockedPubKey.length).toBe(PUBLIC_KEY_SIZE);
     expect(vault.getState()).toBe('unlocked');
 
+    await vault.deleteVault(testVaultId);
+  });
+
+  it('zeroizes private key and propagates error when database initialization fails during passphrase rotation', async () => {
+    const passphrase = 'Passphrase123!';
+    await vault.createVault(passphrase, testVaultId);
+    vault.lockVault();
+
+    let capturedPrivateKey: Uint8Array | null = null;
+    const decryptSpy = vi.spyOn(cryptoModule, 'decryptPrivateKey').mockImplementation(async (...args) => {
+      const pk = await cryptoModule.decryptPrivateKey(...args);
+      capturedPrivateKey = pk;
+      return pk;
+    });
+
+    const openDbSpy = vi.spyOn(storage, 'openVaultDatabase').mockRejectedValueOnce(
+      new VaultError('IndexedDB initialization failed', 'DB_OPEN_FAILED')
+    );
+
+    try {
+      await vault.changePassphrase(passphrase, 'NewPass123!', testVaultId);
+      expect.fail('Expected VaultError due to DB open failure');
+    } catch (err: unknown) {
+      expect(err).toBeInstanceOf(VaultError);
+      expect((err as VaultError).code).toBe('DB_OPEN_FAILED');
+    }
+
+    expect(capturedPrivateKey).not.toBeNull();
+    expect(Array.from(capturedPrivateKey!)).toEqual(new Array(capturedPrivateKey!.length).fill(0));
+
+    decryptSpy.mockRestore();
+    openDbSpy.mockRestore();
     await vault.deleteVault(testVaultId);
   });
 
