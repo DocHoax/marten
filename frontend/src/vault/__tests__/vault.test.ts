@@ -5,7 +5,7 @@ import { serializeAAD, encryptPrivateKey, decryptPrivateKey, PBKDF2_ITERATIONS }
 import { SALT_SIZE, IV_SIZE, PUBLIC_KEY_SIZE, PRIVATE_KEY_SIZE } from '../crypto';
 import { vault } from '../vault';
 import { VaultError, type VaultRecord } from '../types';
-import { getVaultRecord, openVaultDatabase, validateVaultRecord, saveVaultRecord } from '../storage';
+import { getVaultRecord, openVaultDatabase, validateVaultRecord } from '../storage';
 import { generateKeyPair, compareBytes } from '../../crypto';
 import * as storage from '../storage';
 import * as cryptoModule from '../crypto';
@@ -276,9 +276,13 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     await vault.createVault(passphrase, testVaultId);
     vault.lockVault();
 
+    const recordBefore = await getVaultRecord(testVaultId);
+    expect(recordBefore).not.toBeNull();
+
     let capturedPrivateKey: Uint8Array | null = null;
-    const decryptSpy = vi.spyOn(cryptoModule, 'decryptPrivateKey').mockImplementation(async (...args) => {
-      const pk = await cryptoModule.decryptPrivateKey(...args);
+    const originalDecrypt = cryptoModule.decryptPrivateKey;
+    const decryptSpy = vi.spyOn(cryptoModule, 'decryptPrivateKey').mockImplementation(async (ciphertext, salt, iv, pubKey, pass, iters) => {
+      const pk = await originalDecrypt(ciphertext, salt, iv, pubKey, pass, iters);
       capturedPrivateKey = pk;
       return pk;
     });
@@ -293,13 +297,76 @@ describe('Key Vault Security & Failure Mode Tests', () => {
     } catch (err: unknown) {
       expect(err).toBeInstanceOf(VaultError);
       expect((err as VaultError).code).toBe('DB_OPEN_FAILED');
+    } finally {
+      decryptSpy.mockRestore();
+      openDbSpy.mockRestore();
     }
 
     expect(capturedPrivateKey).not.toBeNull();
     expect(Array.from(capturedPrivateKey!)).toEqual(new Array(capturedPrivateKey!.length).fill(0));
 
-    decryptSpy.mockRestore();
-    openDbSpy.mockRestore();
+    // Verify original persisted record remains unchanged after DB_OPEN_FAILED
+    const recordAfter = await getVaultRecord(testVaultId);
+    expect(recordAfter).not.toBeNull();
+    expect(recordAfter!.updatedAt).toBe(recordBefore!.updatedAt);
+    expect(Array.from(recordAfter!.ciphertext)).toEqual(Array.from(recordBefore!.ciphertext));
+
+    // Verify original passphrase still unlocks the vault
+    await vault.unlockVault(passphrase, testVaultId);
+    expect(vault.getState()).toBe('unlocked');
+
+    await vault.deleteVault(testVaultId);
+  });
+
+  it('zeroizes temporary decrypted private key and keeps vault locked when rotation succeeds while vault is locked', async () => {
+    const passphrase = 'Passphrase123!';
+    const newPassphrase = 'NewPass123!';
+    await vault.createVault(passphrase, testVaultId);
+    vault.lockVault();
+    expect(vault.getState()).toBe('locked');
+
+    let capturedPrivateKey: Uint8Array | null = null;
+    const originalDecrypt = cryptoModule.decryptPrivateKey;
+    const decryptSpy = vi.spyOn(cryptoModule, 'decryptPrivateKey').mockImplementation(async (ciphertext, salt, iv, pubKey, pass, iters) => {
+      const pk = await originalDecrypt(ciphertext, salt, iv, pubKey, pass, iters);
+      capturedPrivateKey = pk;
+      return pk;
+    });
+
+    try {
+      await vault.changePassphrase(passphrase, newPassphrase, testVaultId);
+    } finally {
+      decryptSpy.mockRestore();
+    }
+
+    expect(vault.getState()).toBe('locked');
+    expect(() => vault.getPrivateKey()).toThrow(VaultError);
+
+    expect(capturedPrivateKey).not.toBeNull();
+    expect(Array.from(capturedPrivateKey!)).toEqual(new Array(capturedPrivateKey!.length).fill(0));
+
+    // Verify new passphrase successfully unlocks the vault
+    await vault.unlockVault(newPassphrase, testVaultId);
+    expect(vault.getState()).toBe('unlocked');
+
+    await vault.deleteVault(testVaultId);
+  });
+
+  it('preserves and retains decrypted private key in memory when rotation succeeds while vault is unlocked', async () => {
+    const passphrase = 'Passphrase123!';
+    const newPassphrase = 'NewPass123!';
+    await vault.createVault(passphrase, testVaultId);
+    expect(vault.getState()).toBe('unlocked');
+
+    await vault.changePassphrase(passphrase, newPassphrase, testVaultId);
+
+    expect(vault.getState()).toBe('unlocked');
+    const privKey = vault.getPrivateKey();
+    expect(privKey.length).toBe(PRIVATE_KEY_SIZE);
+
+    const signature = await vault.signPayload(new Uint8Array([5, 6, 7, 8]));
+    expect(signature.length).toBe(64);
+
     await vault.deleteVault(testVaultId);
   });
 

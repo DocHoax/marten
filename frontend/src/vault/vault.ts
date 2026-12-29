@@ -289,7 +289,6 @@ export class KeyVaultManager {
     }
 
     let db: IDBDatabase | null = null;
-    let rotationSucceeded = false;
     try {
       db = await openVaultDatabase();
       await new Promise<void>((resolve, reject) => {
@@ -396,8 +395,6 @@ export class KeyVaultManager {
         };
       });
 
-      rotationSucceeded = true;
-
       // Update in-memory state or zeroize
       if (this.state === 'unlocked' && this.activeVaultId === id && decryptedPrivateKey) {
         if (this.unlockedPrivateKey) {
@@ -408,8 +405,19 @@ export class KeyVaultManager {
         if (pub) {
           this.cachedPublicKey = pub;
         }
+        // Ownership transferred, prevent cleanup from zeroizing active key
+        decryptedPrivateKey = null;
+      } else {
+        if (decryptedPrivateKey instanceof Uint8Array) {
+          decryptedPrivateKey.fill(0);
+        }
+        decryptedPrivateKey = null;
       }
     } catch (err: unknown) {
+      if (decryptedPrivateKey instanceof Uint8Array) {
+        decryptedPrivateKey.fill(0);
+        decryptedPrivateKey = null;
+      }
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof VaultError) {
         throw err;
@@ -423,10 +431,8 @@ export class KeyVaultManager {
           // ignore
         }
       }
-      if (!rotationSucceeded) {
-        if (decryptedPrivateKey instanceof Uint8Array) {
-          decryptedPrivateKey.fill(0);
-        }
+      if (decryptedPrivateKey instanceof Uint8Array) {
+        decryptedPrivateKey.fill(0);
       }
     }
   }
